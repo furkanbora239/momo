@@ -14,12 +14,12 @@ describe("native catalog TUI controls", () => {
 
   test("model cards show live price certainty, allowed state, and advisor eligibility", () => {
     const cards = nativePoolModelCards([
-      { ...refs[0]!, available: true, inputPricePerMillion: 0, outputPricePerMillion: 0 },
+      { ...refs[0]!, available: true, inputPricePerMillion: 0, outputPricePerMillion: 0, priceSource: "models.dev" },
       { ...refs[1]!, available: true },
     ], { version: 1, allowed: [{ providerID: refs[0]!.providerID, modelID: refs[0]!.id }], updatedAt: "" }, [refs[1]!])
 
-    expect(cards[0]).toMatchObject({ badge: { text: "ALLOWED" }, bodyLines: ["general pool only", "in $0.00 / out $0.00 per M"] })
-    expect(cards[1]).toMatchObject({ badge: { text: "EXCLUDED" }, bodyLines: ["advisor eligible", "price unknown"] })
+    expect(cards[0]).toMatchObject({ badge: { text: "ALLOWED" }, bodyLines: ["general pool only", "Listed (models.dev): $0/$0 in/out per M"] })
+    expect(cards[1]).toMatchObject({ badge: { text: "EXCLUDED" }, bodyLines: ["advisor eligible", "Price unknown"] })
   })
 
   test("provider cards derive visible toggle state without exposing credentials", () => {

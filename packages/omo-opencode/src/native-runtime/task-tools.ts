@@ -18,6 +18,8 @@ import type { Plugin } from "@opencode/plugin"
 import { createNativeTaskEngine } from "../native-task"
 import type { NativeTaskEngine, NativeTaskRole } from "../native-task"
 import { createNativeCatalogAdapter, createNativeCatalogKnowledgeStore, createNativeResearchDiscovery, isAutomaticResearchExecutor, hasUsableModelKnowledge, createNativePublishedModelReader, registerNativeCatalogKnowledgeTool } from "../native-catalog"
+import { createNativePriceRegistryReader } from "../native-catalog/price-registry-reader"
+import { presentReferencePrice } from "../native-catalog/price-presentation"
 import { createNativeRouter, createJsonlNativeRouterStore } from "../native-routing"
 import { createFileNativeTaskRepository } from "../native-task"
 import { createNativeSessionRuntime } from "./session-runtime"
@@ -95,9 +97,13 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       if (!engine) throw new Error("Native task engine is not ready for maintenance")
       const snapshot = catalog.snapshot(), key = `${model.providerID}/${model.id}`
       const facts = snapshot.models.find(item => item.providerID === model.providerID && item.id === model.id)
-      const identity = { transportModelID: snapshot.transportModelIDs[key], canonical: facts?.canonical, name: facts?.displayName, family: facts?.family, description: facts?.published?.description }
-      return engine.createResearch({ taskID, executor, callerSessionID: context.rootSessionID, sourceDecisionID: context.decisionId, prompt: `Research the exact model ${model.providerID}/${model.id} from official model cards and documentation. Save a concise summary, strengths and limitations with source URLs using momo_catalog_enrich. Cover coding, research, planning, analysis, writing and image understanding only when documented. Distinguish model capabilities from this endpoint's prices or availability; never infer a free price from another provider. Leave unsupported claims unknown. Current model identity facts: ${JSON.stringify(identity)}.`, scope: `Origin decision ${context.decisionId}. Exact model ${model.providerID}/${model.id}. Headless maintenance: do not request caller choices or questions.`, })
+      const identity = { transportModelID: snapshot.transportModelIDs[key], canonical: facts?.canonical, name: facts?.displayName, family: facts?.family, description: facts?.published?.description, referencePrice: presentReferencePrice(facts?.referencePrice) }
+      return engine.createResearch({ taskID, executor, callerSessionID: context.rootSessionID, sourceDecisionID: context.decisionId, prompt: `Research the exact model ${model.providerID}/${model.id} from official model cards and documentation. Save a concise summary, strengths and limitations with source URLs using momo_catalog_enrich. Cover coding, research, planning, analysis, writing and image understanding only when documented. Distinguish model capabilities from this endpoint's prices or availability; never infer a free price from another provider. Do not save the public reference as an endpoint price. Leave unsupported claims unknown. Current model identity facts: ${JSON.stringify(identity)}.`, scope: `Origin decision ${context.decisionId}. Exact model ${model.providerID}/${model.id}. Headless maintenance: do not request caller choices or questions.`, })
     },
+  })
+  const priceRegistry = createNativePriceRegistryReader({
+    directory: join(homeRoot(), ".omo/native/price-registry-v1"),
+    network: appConfig.catalog?.enabled !== false,
   })
   const catalog = createNativeCatalogAdapter({
     context: ctx,
@@ -107,6 +113,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     advisorModels: advisorPool.read(),
     routerStore,
     knowledgeStore,
+    readPriceRegistry: priceRegistry.read,
     readPublishedModels: createNativePublishedModelReader({ cachePath: join(homeRoot(), ".omo/native/published-models.json") }),
     researchModel: (model, research) => maintenance.enqueue(model, research),
     onError: (message, error) => console.warn(message, error),
@@ -336,6 +343,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   void maintenanceRunner.run().catch(error => console.warn("momo catalog discovery failed", error))
   jobRouting.classifier.start()
   const watchdog = setInterval(() => {
+    void priceRegistry.refresh()
       void Promise.all([nativeEngine.checkWatchdogs(), nativeEngine.retryDeliveries(), maintenanceRunner.run()]).catch((error: unknown) => console.warn("momo native task recovery failed", error))
   }, 30_000)
   return {
@@ -343,6 +351,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     dispose: async () => {
       disposed = true
       clearInterval(watchdog)
+      await priceRegistry.dispose()
       await maintenanceRunner.stop()
       await jobRouting.classifier.stop()
       await iterator.return?.()

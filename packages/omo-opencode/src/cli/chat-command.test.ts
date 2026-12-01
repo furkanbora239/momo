@@ -44,6 +44,16 @@ describe("openChat", () => {
     expect(deps.open).not.toHaveBeenCalled()
   })
 
+  test("optional catalog prices annotate the same model choices without affecting eligibility", async () => {
+    const deps = fixture()
+    const prices = new Map([["fixture/alpha", "LiteLLM base ref $2.5/$7 in/out per M (not billing)"]])
+    const readPrices = mock(async () => prices)
+    await openChat(directory, {}, { ...deps, readPrices })
+    expect(deps.chooseModel).toHaveBeenCalledWith(["fixture/alpha", "fixture/organization/beta"], prices)
+    await openChat(directory, { model: "fixture/alpha" }, { ...deps, readPrices })
+    expect(readPrices).toHaveBeenCalledTimes(1)
+  })
+
   test("an explicit available model bypasses the picker", async () => {
     const deps = fixture()
     await openChat(directory, { model: "fixture/alpha" }, deps)

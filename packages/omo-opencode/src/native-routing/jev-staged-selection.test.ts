@@ -181,10 +181,12 @@ test("final model criteria retain bounded published model evidence without dupli
     ...candidate.facts,
     displayName: "SDK display name", family: "SDK family", canonical: "provider/canonical", inputModalities: ["text", "image"], outputModalities: ["text"],
     published: { source: "https://models.dev/api.json", name: "Published name", description: "d".repeat(2000), family: "Published family", reasoning: true },
+    referencePrice: { kind: "public-api-reference", currency: "USD", inputPerMillion: 2.5, outputPerMillion: 7, source: "", revision: "a".repeat(40), asOf: "2026-01-01", checkedAt: Date.now() },
   } }
   const criteria = JSON.parse(Object.values(candidateCriteria([enriched]))[0]!)
   expect(criteria).toMatchObject({ displayName: "SDK display name", family: "SDK family", canonical: "provider/canonical", published: { source: "https://models.dev/api.json", name: "Published name", family: "Published family", reasoning: true }, pricesPerMillion: { input: 0, output: "unknown" } })
   expect(criteria.inputModalities).toEqual(["text", "image"])
+  expect(criteria.referencePrice).toMatchObject({ inputPerMillion: 2.5, outputPerMillion: 7, stale: false })
   expect(criteria.outputModalities).toEqual(["text"])
   expect(criteria.published.description).toHaveLength(1600)
   expect(Object.keys(criteria.published).sort()).toEqual(["description", "family", "name", "reasoning", "source"])

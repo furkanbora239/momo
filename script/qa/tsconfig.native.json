@@ -2,6 +2,7 @@
   "extends": "../tsconfig.json",
   "include": [
     "./momo-native-price-acceptance.ts",
+    "./momo-native-git-prices.ts",
     "./momo-native-restart-cancel.ts",
     "./momo-native-tool-watchdog.ts",
     "./momo-native-delivery-faults.ts",

@@ -1,5 +1,6 @@
 import type { NativeCatalogSnapshot } from "../../native-catalog"
-import type { NativeModelRef } from "../../native-routing/types"
+import { nativePriceLines } from "../../native-catalog/price-presentation"
+import type { NativeModelFacts, NativeModelRef } from "../../native-routing/types"
 import type { ModelPool } from "../../shared/model-pool"
 import { isModelAllowed, toggleModelInPool } from "../../shared/model-pool"
 import type { ProviderToggles } from "../../shared/provider-toggles"
@@ -45,7 +46,7 @@ export function nativeAdvisorPoolAfterToggle(
 }
 
 export function nativePoolModelCards(
-  models: readonly (NativeModelRef & { readonly inputPricePerMillion?: number; readonly outputPricePerMillion?: number; readonly contextLength?: number })[],
+  models: readonly (NativeModelRef & Partial<NativeModelFacts>)[],
   pool: ModelPool,
   advisorPool: readonly NativeModelRef[],
 ): NativeModelCard[] {
@@ -60,9 +61,7 @@ export function nativePoolModelCards(
       badge: { text: allowed ? "ALLOWED" : "EXCLUDED", tone: allowed ? "positive" : "negative" },
       bodyLines: [
         advisor ? "advisor eligible" : "general pool only",
-        model.inputPricePerMillion === undefined || model.outputPricePerMillion === undefined
-          ? "price unknown"
-          : `in $${model.inputPricePerMillion.toFixed(2)} / out $${model.outputPricePerMillion.toFixed(2)} per M`,
+        ...nativePriceLines(model),
         ...(model.contextLength === undefined ? [] : [`${model.contextLength.toLocaleString()} context`]),
       ],
       indent: 0,

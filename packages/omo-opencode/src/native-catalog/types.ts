@@ -24,6 +24,7 @@ export interface NativeCatalogModelFacts extends NativeModelFacts {
 }
 
 export interface NativeCatalogAdapterOptions {
+  readonly readPriceRegistry?: () => Promise<import("./reference-prices").PriceRegistrySnapshot | undefined>
   readonly readPublishedModels?: (models: readonly import("@opencode/client").ModelInfo[], providers: readonly import("@opencode/client").ProviderInfo[]) => Promise<ReadonlyMap<string, import("./published-models").NativePublishedModel>>
   readonly readMaintenance?: () => Promise<import("./research-maintenance").NativeResearchMaintenanceEntry[]>
   readonly modelPolicyHealth?: import("./model-policy-health").NativeModelPolicyHealth
