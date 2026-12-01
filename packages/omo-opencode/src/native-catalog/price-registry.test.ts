@@ -52,6 +52,8 @@ test("converts exact public USD/token to USD/million and rejects rebound and amb
 })
 
 test.skipIf(process.platform === "win32" || !Bun.which("git"))("real git stages one concurrent fetch, recovers a long gap, rejects bad updates, and retains offline data", async () => {
+  const fixtureEnv = ["PATH", "OPENCODE_DISABLE_MODELS_FETCH", "MOMO_DISABLE_PRICE_CATALOG_FETCH"] as const
+  const previousEnv = fixtureEnv.map(key => [key, process.env[key]] as const)
   const previousPath = process.env.PATH
   const gitBinary = Bun.which("git")!
   const root = await mkdtemp(join(tmpdir(), "momo-prices-test-"))
@@ -79,9 +81,12 @@ test.skipIf(process.platform === "win32" || !Bun.which("git"))("real git stages 
 for arg; do
   if [ "$arg" = fetch ]; then printf 'fetch\\n' >> '${log}'; break; fi
 done
-exec '${gitBinary}' -c protocol.file.allow=always -c 'url.file://${repo}.insteadOf=${priceRegistryURL}' "$@"
+GIT_ALLOW_PROTOCOL=file exec '${gitBinary}' -c 'url.file://${repo}.insteadOf=${priceRegistryURL}' "$@"
 `, { mode: 0o700 })
     process.env.PATH = `${bin}:${previousPath}`
+    // Override CI's fetch guard only while Git is restricted to the local fixture.
+    delete process.env.OPENCODE_DISABLE_MODELS_FETCH
+    delete process.env.MOMO_DISABLE_PRICE_CATALOG_FETCH
     const a = reader(), b = reader()
     const observer = createNativePriceRegistryReader({ ...options, network: false })
     expect(await a.read()).toBeUndefined()
@@ -139,8 +144,10 @@ exec '${gitBinary}' -c protocol.file.allow=always -c 'url.file://${repo}.instead
     expect((await observer.read())?.revision).toBe(replacement)
     expect((await readFile(log, "utf8")).match(/fetch/g)).toHaveLength(11)
   } finally {
-    if (previousPath === undefined) delete process.env.PATH
-    else process.env.PATH = previousPath
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     await rm(root, { recursive: true, force: true })
   }
 }, 15_000)

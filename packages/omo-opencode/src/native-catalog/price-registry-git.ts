@@ -118,7 +118,8 @@ export async function acquireGitPriceRegistry(directory: string, previous?: stri
   // blob wants have no commit ancestry, and do not need the staging shallow file.
   // The staging repository is disposable and no history reads follow this.
   writeFileSync(join(directory, "shallow"), "")
-  await git(["fetch", `--filter=blob:limit=${registryMaxBytes + 1}`, "--no-tags", "--no-auto-gc", "--no-write-fetch-head", "origin", blob])
+  // The OID is a blob, not a commit: do not negotiate commit haves for it.
+  await git(["-c", "fetch.negotiationAlgorithm=noop", "fetch", `--filter=blob:limit=${registryMaxBytes + 1}`, "--no-tags", "--no-auto-gc", "--no-write-fetch-head", "origin", blob])
   const size = Number((await git(["cat-file", "-s", blob])).trim())
   if (!Number.isSafeInteger(size) || size <= 0 || size > registryMaxBytes) throw new Error("Invalid registry file size")
   return { revision, asOf, raw: await git(["cat-file", "blob", blob], registryMaxBytes) }
