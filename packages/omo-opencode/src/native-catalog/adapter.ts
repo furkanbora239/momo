@@ -8,6 +8,7 @@ import { createProviderHealthStore } from "../shared/provider-health"
 import { createNativeControlStores } from "./native-control-stores"
 import { createNativeLiveModelCache, fetchNativeLiveModels, type NativeLiveModel, type NativeLiveModelsResult } from "./live-models"
 import { nativeModelFacts, resolveNativePriceSource } from "./model-facts"
+import { registryPrice } from "./reference-prices"
 import { hasUsableModelKnowledge, hasVerifiedKnowledgeSource } from "./knowledge-facts"
 import { readBundledModelKnowledge } from "./model-cards"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
@@ -36,11 +37,17 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     const [providerResponse, modelResponse] = await Promise.all([options.context.provider.list(), options.context.model.list()])
     const providers = providerResponse.data
     const models = modelResponse.data
-    const publishedModels = await options.readPublishedModels?.(models, providers) ?? new Map()
+    const [publishedModels, priceRegistry] = await Promise.all([
+      options.readPublishedModels?.(models, providers) ?? new Map(),
+      options.readPriceRegistry?.(),
+    ])
     const publicModels = models.filter((model) => {
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
       const provider = providers.find((item) => item.id === model.providerID)
-      return provider !== undefined && isOfficialPublicProvider(provider, model) && published?.inputPricePerMillion === 0 && published.outputPricePerMillion === 0
+      if (!provider || !isOfficialPublicProvider(provider, model) || published?.inputPricePerMillion !== 0 || published.outputPricePerMillion !== 0) return false
+      const { source, verified } = resolveNativePriceSource(model, options)
+      const own = nativeModelFacts(model, source, verified)
+      return (own.inputPricePerMillion ?? 0) === 0 && (own.outputPricePerMillion ?? 0) === 0
     }).map((model) => ({ providerID: model.providerID, id: model.id }))
     const publicKeys = new Set(publicModels.map((model) => `${model.providerID}/${model.id}`))
     const publicOnlyProviders = new Set<string>()
@@ -67,7 +74,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         return { provider, connected: true }
       }
       if (!connected) unavailableProviders[provider.id] = { reason: "no active OpenCode integration connection" }
-      return { provider, connected: connected !== undefined }
+      return { provider, connected: connected !== undefined, connection: connected }
     }))
     const activeProviders = connectionStates.filter((item) => item.connected).map((item) => item.provider)
     const liveByProvider = new Map<string, NativeLiveModelsResult>()
@@ -81,6 +88,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     }
 
     const eligibleIDs = new Set(activeProviders.map((provider) => provider.id))
+    const activeByID = new Map(connectionStates.map(state => [state.provider.id, state]))
     const facts: NativeCatalogModelFacts[] = []
     const unavailableModels: Record<string, { reason: string; until: number }> = {}
     const sources: Record<string, readonly string[]> = {}
@@ -94,7 +102,12 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const liveRecord = live?.models.get(model.modelID)
       if (live?.authoritative && !liveRecord) continue
       const modelRef = { providerID: model.providerID, id: model.id }
-      const published = publishedModels.get(`${model.providerID}/${model.id}`)
+      const state = activeByID.get(model.providerID)
+      const oauth = state?.connection?.type === "credential" && state.connection.method === "oauth"
+      const metadata = publishedModels.get(`${model.providerID}/${model.id}`)
+      const published = oauth && metadata
+        ? { ...metadata, inputPricePerMillion: undefined, outputPricePerMillion: undefined }
+        : metadata
       const metadataPrice = published?.inputPricePerMillion !== undefined && published.outputPricePerMillion !== undefined
         ? { inputPerMillion: published.inputPricePerMillion, outputPerMillion: published.outputPricePerMillion, source: published.source }
         : undefined
@@ -102,10 +115,17 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const publishedPrice = researchedPrice ?? metadataPrice
       const price = researchedPrice ? { source: "provider" as const, verified: true }
         : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
-      const fact = nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
+      const own = resolveNativePriceSource(model, options)
+      const billing = nativeModelFacts(oauth ? { ...model, cost: [] } : model, own.source, own.verified, liveRecord?.contextLength)
+      const fact = !oauth && billing.priceCurrency === "unknown" && publishedPrice
+        ? nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
+        : billing
+      const referencePrice = billing.inputPricePerMillion === undefined || billing.outputPricePerMillion === undefined
+        ? registryPrice(priceRegistry, model, state?.provider)
+        : undefined
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
-      const enriched = published ? { ...fact, published } : fact
+      const enriched = { ...fact, ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}) }
       facts.push(policy ? { ...enriched, available: false } : enriched)
       const key = `${model.providerID}/${model.id}`
       transportModelIDs[key] = model.modelID

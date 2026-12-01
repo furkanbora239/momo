@@ -37,6 +37,49 @@ function model(providerID: string, id: string, extras: Record<string, unknown> =
 }
 
 describe("native catalog adapter", () => {
+  it("retains provider prices including known zero, and never treats a public rate as OAuth billing", async () => {
+    const providers = [provider("openai", { package: "@ai-sdk/openai", settings: { baseURL: "https://api.openai.com/v1" } })]
+    const models = [
+      model("openai", "paid", { package: "@ai-sdk/openai" }),
+      model("openai", "explicit-zero", { package: "@ai-sdk/openai", cost: [{ input: 0, output: 0 }] }),
+      model("openai", "missing", { package: "@ai-sdk/openai", cost: [] }),
+      model("openai", "unpublished", { package: "@ai-sdk/openai", cost: [] }),
+    ]
+    const fixture = contextFixture({ providers, models })
+    const key = { type: "credential", id: "credential-1", label: "fixture", method: "key" } as const
+    let oauth = false
+    const adapter = createNativeCatalogAdapter({
+      context: { ...fixture, integration: { ...fixture.integration, connection: { ...fixture.integration.connection,
+        active: async () => oauth ? { ...key, method: "oauth" } : key,
+      } } },
+      readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
+      readHealth: () => ({}),
+      readPublishedModels: async () => new Map(["paid", "explicit-zero"].map(id => [`openai/${id}`, {
+        source: "https://models.dev/api.json", inputPricePerMillion: 10, outputPricePerMillion: 20,
+      }])),
+      readPriceRegistry: async () => ({
+        asOf: "2026-01-01", checkedAt: 0, revision: "a".repeat(40),
+        rates: Object.fromEntries(["paid", "explicit-zero", "missing"].map(id => [`openai/${id}`, { inputPerMillion: 0, outputPerMillion: 5 }])),
+      }),
+      priceProvenance: model => model.id === "explicit-zero" ? "provider" : model.id === "paid" ? "opencode.model.list" : "unknown",
+    })
+    const byID = async () => new Map((await adapter.refresh()).models.map(row => [row.id, row]))
+    const metered = await byID()
+    expect(metered.get("paid")).toMatchObject({ inputPricePerMillion: 0.2, outputPricePerMillion: 1.1 })
+    expect(metered.get("explicit-zero")).toMatchObject({ inputPricePerMillion: 0, outputPricePerMillion: 0 })
+    expect(metered.get("explicit-zero")?.referencePrice).toBeUndefined()
+    expect(metered.get("missing")).toMatchObject({ priceSource: "unknown", referencePrice: { kind: "public-api-reference", inputPerMillion: 0, outputPerMillion: 5 } })
+    expect(metered.get("unpublished")?.referencePrice).toBeUndefined()
+    oauth = true
+    const subscription = await byID()
+    for (const row of subscription.values()) {
+      expect(row.priceSource).toBe("unknown")
+      expect(row.inputPricePerMillion).toBeUndefined()
+      expect(row.outputPricePerMillion).toBeUndefined()
+    }
+    expect(subscription.get("paid")?.published?.inputPricePerMillion).toBeUndefined()
+    expect(subscription.get("paid")?.referencePrice?.outputPerMillion).toBe(5)
+  })
   for (const status of [404, 405]) it(`recovers persisted unsupported discovery health (${status}) without ignoring other failures`, async () => {
     let reason = `live model endpoint returned HTTP ${status}`
     let statusCode = status
@@ -336,7 +379,8 @@ describe("published free model admission", () => {
     const adapter = createNativeCatalogAdapter({
       context: contextFixture({
         providers: [provider("opencode", { integrationID: "missing", settings: { baseURL: "https://opencode.ai/zen/v1" } })],
-        models: [model("opencode", "free"), model("opencode", "paid"), model("opencode", "unknown")],
+        models: [model("opencode", "free", { cost: [] }), model("opencode", "paid"), model("opencode", "unknown"),
+          model("opencode", "conflict")],
       }),
       readPool: () => pool,
       readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
@@ -344,6 +388,7 @@ describe("published free model admission", () => {
       readPublishedModels: async () => new Map([
         ["opencode/free", { source: "https://models.dev/api.json", description: "Coding model", inputPricePerMillion: 0, outputPricePerMillion: 0 }],
         ["opencode/paid", { source: "https://models.dev/api.json", inputPricePerMillion: 1, outputPricePerMillion: 2 }],
+        ["opencode/conflict", { source: "https://models.dev/api.json", inputPricePerMillion: 0, outputPricePerMillion: 0 }],
       ]),
       fetchImpl: async () => { throw new Error("public discovery must not resolve or send expired credentials") },
     })

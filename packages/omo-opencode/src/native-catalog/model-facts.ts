@@ -24,7 +24,7 @@ export function nativeModelFacts(
 ): NativeCatalogModelFacts {
   const cost = publishedPrice
     ? { input: publishedPrice.inputPerMillion, output: publishedPrice.outputPerMillion }
-    : costFor(model, provenanceVerified)
+    : priceSource === "unknown" ? {} : costFor(model, provenanceVerified)
   const contextLength = liveContext ?? finiteNumber(model.limit.context)
   const capabilities = [
     ...(model.capabilities.input.includes("image") ? ["vision"] : []),
@@ -59,6 +59,6 @@ export function resolveNativePriceSource(
   const hasPublishedPrice = model.cost.some((price) => price.input > 0 || price.output > 0)
   return {
     source: explicit ?? (hasPublishedPrice ? "opencode.model.list" : "unknown"),
-    verified: explicit !== undefined,
+    verified: explicit !== undefined && explicit !== "unknown",
   }
 }
