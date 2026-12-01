@@ -1,4 +1,5 @@
 import type { NativeTask, NativeTaskKind, NativeTaskRepository, NativeTaskRole } from "../native-task"
+import { presentReferencePrice } from "../native-catalog/price-presentation"
 import { nativeAgentPermissions, nativeToolAllowed } from "./role-policy"
 
 const previewLimit = 2048
@@ -65,7 +66,9 @@ function modelFacts(value: unknown) {
   const facts = typeof value === "object" && value !== null ? value as Record<string, unknown> : {}
   const number = (key: string) => typeof facts[key] === "number" ? facts[key] : undefined
   const string = (key: string) => typeof facts[key] === "string" ? bounded(facts[key], 256) : undefined
-  return { toolCall: typeof facts.toolCall === "boolean" ? facts.toolCall : undefined, contextLength: number("contextLength"), inputPricePerMillion: number("inputPricePerMillion"), outputPricePerMillion: number("outputPricePerMillion"), priceCurrency: string("priceCurrency"), priceSource: string("priceSource") }
+  const inputPricePerMillion = number("inputPricePerMillion")
+  const outputPricePerMillion = number("outputPricePerMillion")
+  return { toolCall: typeof facts.toolCall === "boolean" ? facts.toolCall : undefined, contextLength: number("contextLength"), inputPricePerMillion, outputPricePerMillion, priceCurrency: string("priceCurrency"), priceSource: string("priceSource"), priceOrigin: string("priceOrigin"), priceLabel: inputPricePerMillion !== undefined || outputPricePerMillion !== undefined ? "Listed rate, not verified account billing" : undefined, referencePrice: presentReferencePrice(facts.referencePrice) }
 }
 
 export function candidatePage(task: NativeTask, options: TaskPage & { role?: NativeTaskRole; providerID?: string }) {

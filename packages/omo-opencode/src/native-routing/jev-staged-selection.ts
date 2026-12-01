@@ -1,5 +1,6 @@
 import { NativeJevUsageError } from "./jev-usage"
 import { hasValidProbabilityMass } from "./probability-mass"
+import { presentReferencePrice } from "../native-catalog/price-presentation"
 import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type { NativeCandidate, NativeJevAnswer, NativeJevRequest } from "./types"
 
@@ -30,7 +31,7 @@ export function candidateCriteria(candidates: readonly NativeCandidate[]): Recor
       ...(boundedText(published.family, 160) ? { family: boundedText(published.family, 160) } : {}),
       ...(typeof published.reasoning === "boolean" ? { reasoning: published.reasoning } : {}),
     } : undefined
-    return [key(candidate), JSON.stringify({ displayName: boundedText(facts.displayName, 160), family: boundedText(facts.family, 160), canonical: boundedText(facts.canonical, 256), published: publishedMetadata, role: candidate.role, model, pricesPerMillion: { input: facts.inputPricePerMillion ?? "unknown", output: facts.outputPricePerMillion ?? "unknown" }, priceCurrency: facts.priceCurrency ?? "unknown", priceOrigin: facts.priceOrigin ?? facts.priceSource ?? "unknown", contextLength: facts.contextLength ?? "unknown", toolCall: facts.toolCall ?? "unknown", capabilities: facts.capabilities ?? "unknown", inputModalities: facts.inputModalities ?? "unknown", outputModalities: facts.outputModalities ?? "unknown", knowledge: knowledge.known ? knowledge : "unknown" })]
+    return [key(candidate), JSON.stringify({ displayName: boundedText(facts.displayName, 160), family: boundedText(facts.family, 160), canonical: boundedText(facts.canonical, 256), published: publishedMetadata, role: candidate.role, model, pricesPerMillion: { input: facts.inputPricePerMillion ?? "unknown", output: facts.outputPricePerMillion ?? "unknown" }, priceCurrency: facts.priceCurrency ?? "unknown", priceOrigin: facts.priceOrigin ?? facts.priceSource ?? "unknown", priceLabel: "Listed rates, not verified account billing", referencePrice: presentReferencePrice(facts.referencePrice), contextLength: facts.contextLength ?? "unknown", toolCall: facts.toolCall ?? "unknown", capabilities: facts.capabilities ?? "unknown", inputModalities: facts.inputModalities ?? "unknown", outputModalities: facts.outputModalities ?? "unknown", knowledge: knowledge.known ? knowledge : "unknown" })]
   }))
 }
 

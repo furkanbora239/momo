@@ -2,6 +2,8 @@ import { autocomplete, isCancel } from "@clack/prompts"
 import type { Command } from "commander"
 import { spawn } from "node:child_process"
 import { resolve } from "node:path"
+import { nativePriceLines } from "../native-catalog/price-presentation"
+import type { NativeCatalogSnapshot } from "../native-catalog"
 
 interface ChatOptions {
   readonly model?: string
@@ -11,21 +13,26 @@ interface ChatOptions {
 
 interface ChatDependencies {
   readonly interactive: boolean
-  readonly chooseModel: (models: readonly string[]) => Promise<string | undefined>
+  readonly chooseModel: (models: readonly string[], prices?: ReadonlyMap<string, string>) => Promise<string | undefined>
+  readonly readPrices?: (serverArgs: readonly string[], directory: string) => Promise<ReadonlyMap<string, string>>
   readonly capture: (args: readonly string[], directory: string) => Promise<string>
   readonly open: (sessionID: string, args: readonly string[], directory: string) => Promise<number>
 }
 
-function runOpenCode(args: readonly string[], directory: string, freshChatID?: string) {
+function runOpenCode(args: readonly string[], directory: string, freshChatID?: string, priceProbe = false) {
   return new Promise<{ output: string; code: number }>((resolve, reject) => {
     const child = spawn(process.env.MOMO_NATIVE_OPENCODE_BIN ?? "opencode", args, {
       cwd: directory,
-      stdio: freshChatID ? "inherit" : ["ignore", "pipe", "inherit"],
+      stdio: freshChatID ? "inherit" : ["ignore", "pipe", priceProbe ? "ignore" : "inherit"],
+      signal: priceProbe ? AbortSignal.timeout(2_000) : undefined,
       // The TUI opens by ID, so plugins can distinguish this launch from resuming an existing chat.
       env: freshChatID ? { ...process.env, MOMO_NATIVE_FRESH_CHAT_ID: freshChatID } : undefined,
     })
     let output = ""
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk })
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk
+      if (priceProbe && output.length > 8 * 1024 * 1024) child.kill()
+    })
     child.once("error", reject)
     child.once("close", (code) => resolve({ output, code: code ?? 1 }))
   })
@@ -35,13 +42,23 @@ const defaults: ChatDependencies = {
   get interactive() {
     return Boolean(process.stdin.isTTY && process.stdout.isTTY)
   },
-  async chooseModel(models) {
+  async chooseModel(models, prices) {
     const choice = await autocomplete({
       message: "Choose the model for this chat",
       maxItems: 8,
-      options: models.map((model) => ({ value: model, label: model })),
+      options: models.map((model) => ({ value: model, label: model, hint: prices?.get(model) })),
     })
     return isCancel(choice) ? undefined : choice
+  },
+  async readPrices(serverArgs, directory) {
+    const path = `/api/rpc/momo.native/catalogSnapshot?${new URLSearchParams({ "location[directory]": directory })}`
+    // Prices are optional hints, never part of model admission or chat startup.
+    const { output, code } = await runOpenCode(["api", "POST", path, ...serverArgs, "--data", '{"input":{}}'], directory, undefined, true)
+    if (code !== 0) return new Map()
+    const result: { output?: { snapshot?: NativeCatalogSnapshot } } = JSON.parse(output)
+    return new Map(result.output?.snapshot?.models.map(model => [
+      `${model.providerID}/${model.id}`, nativePriceLines(model).join(" · "),
+    ]))
   },
   async capture(args, directory) {
     const { output, code } = await runOpenCode(args, directory)
@@ -68,7 +85,9 @@ export async function openChat(
     .filter((line) => /^[^\s/]+\/\S+$/.test(line)))]
   if (models.length === 0) throw new Error("OpenCode has no available chat models in this project")
 
-  const selection = options.model ?? await deps.chooseModel(models)
+  const selection = options.model ?? await (deps.readPrices
+    ? deps.chooseModel(models, await deps.readPrices(serverArgs, location.directory).catch(() => undefined))
+    : deps.chooseModel(models))
   if (selection === undefined) return 0
   if (!models.includes(selection)) throw new Error(`Model unavailable in this project: ${selection}`)
   const divider = selection.indexOf("/")

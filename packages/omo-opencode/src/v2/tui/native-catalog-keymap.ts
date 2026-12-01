@@ -1,6 +1,7 @@
 import type { DialogSelectOption, KeymapCommand } from "@opencode/plugin/tui/context"
 
 import type { NativeCatalogSnapshot } from "../../native-catalog"
+import { nativePriceLines } from "../../native-catalog/price-presentation"
 import type { NativeModelRef } from "../../native-routing/types"
 import { isModelAllowed, toggleModelInPool, type ModelPool } from "../../shared/model-pool"
 import { isProviderDisabled, setProviderDisabled, type ProviderToggles } from "../../shared/provider-toggles"
@@ -20,9 +21,7 @@ function modelOptions(
     const ref = { providerID: model.providerID, id: model.id }
     const eligibleForAdvisor = advisor.some((item) => modelKey(item) === modelKey(ref))
     const allowed = isModelAllowed(pool, ref.providerID, ref.id)
-    const price = model.inputPricePerMillion === undefined || model.outputPricePerMillion === undefined
-      ? "price unknown"
-      : `in $${model.inputPricePerMillion.toFixed(2)} / out $${model.outputPricePerMillion.toFixed(2)} per M`
+    const price = nativePriceLines(model).join(" · ")
     return {
       value: ref,
       title: `${ref.providerID}/${ref.id} · ${allowed ? "allowed" : "excluded"}`,
