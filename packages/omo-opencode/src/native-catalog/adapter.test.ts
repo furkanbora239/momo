@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { NativeCatalogContext } from "./types"
 import { createNativeCatalogAdapter } from "./adapter"
+import { isAutomaticResearchExecutor } from "./research-discovery"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
 import { createNativeModelPolicyHealth } from "./model-policy-health"
 
@@ -54,21 +55,23 @@ describe("native catalog adapter", () => {
       } } },
       readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
       readHealth: () => ({}),
-      readPublishedModels: async () => new Map(["paid", "explicit-zero"].map(id => [`openai/${id}`, {
+      readPublishedModels: async () => new Map(["paid"].map(id => [`openai/${id}`, {
         source: "https://models.dev/api.json", inputPricePerMillion: 10, outputPricePerMillion: 20,
       }])),
       readPriceRegistry: async () => ({
         asOf: "2026-01-01", checkedAt: 0, revision: "a".repeat(40),
-        rates: Object.fromEntries(["paid", "explicit-zero", "missing"].map(id => [`openai/${id}`, { inputPerMillion: 0, outputPerMillion: 5 }])),
+        rates: Object.fromEntries(["paid", "explicit-zero", "missing"].map(id => [`openai/${id}`, { inputPerMillion: 0, outputPerMillion: id === "missing" ? 0 : 5 }])),
       }),
       priceProvenance: model => model.id === "explicit-zero" ? "provider" : model.id === "paid" ? "opencode.model.list" : "unknown",
     })
     const byID = async () => new Map((await adapter.refresh()).models.map(row => [row.id, row]))
     const metered = await byID()
-    expect(metered.get("paid")).toMatchObject({ inputPricePerMillion: 0.2, outputPricePerMillion: 1.1 })
+    expect(metered.get("paid")).toMatchObject({ inputPricePerMillion: 10, outputPricePerMillion: 20, priceSource: "models.dev" })
     expect(metered.get("explicit-zero")).toMatchObject({ inputPricePerMillion: 0, outputPricePerMillion: 0 })
-    expect(metered.get("explicit-zero")?.referencePrice).toBeUndefined()
-    expect(metered.get("missing")).toMatchObject({ priceSource: "unknown", referencePrice: { kind: "public-api-reference", inputPerMillion: 0, outputPerMillion: 5 } })
+    expect(metered.get("explicit-zero")?.referencePrice?.outputPerMillion).toBe(5)
+    expect(metered.get("missing")).toMatchObject({ priceSource: "unknown", referencePrice: { kind: "public-api-reference", inputPerMillion: 0, outputPerMillion: 0 } })
+    expect(metered.get("missing")?.inputPricePerMillion).toBeUndefined()
+    expect(isAutomaticResearchExecutor(metered.get("missing")!)).toBe(false)
     expect(metered.get("unpublished")?.referencePrice).toBeUndefined()
     oauth = true
     const subscription = await byID()
@@ -379,8 +382,7 @@ describe("published free model admission", () => {
     const adapter = createNativeCatalogAdapter({
       context: contextFixture({
         providers: [provider("opencode", { integrationID: "missing", settings: { baseURL: "https://opencode.ai/zen/v1" } })],
-        models: [model("opencode", "free", { cost: [] }), model("opencode", "paid"), model("opencode", "unknown"),
-          model("opencode", "conflict")],
+        models: [model("opencode", "free"), model("opencode", "paid"), model("opencode", "unknown")],
       }),
       readPool: () => pool,
       readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
@@ -388,7 +390,6 @@ describe("published free model admission", () => {
       readPublishedModels: async () => new Map([
         ["opencode/free", { source: "https://models.dev/api.json", description: "Coding model", inputPricePerMillion: 0, outputPricePerMillion: 0 }],
         ["opencode/paid", { source: "https://models.dev/api.json", inputPricePerMillion: 1, outputPricePerMillion: 2 }],
-        ["opencode/conflict", { source: "https://models.dev/api.json", inputPricePerMillion: 0, outputPricePerMillion: 0 }],
       ]),
       fetchImpl: async () => { throw new Error("public discovery must not resolve or send expired credentials") },
     })
@@ -396,6 +397,7 @@ describe("published free model admission", () => {
     expect(snapshot.connectedProviders).toEqual(["opencode"])
     expect(snapshot.models).toHaveLength(1)
     expect(snapshot.models[0]).toMatchObject({ id: "free", inputPricePerMillion: 0, outputPricePerMillion: 0, priceOrigin: "https://models.dev/api.json", published: { description: "Coding model" } })
+    expect(isAutomaticResearchExecutor(snapshot.models[0]!)).toBe(true)
   })
 
   it("keeps public free models disabled when their provider toggle is off", async () => {

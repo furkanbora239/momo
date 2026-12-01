@@ -21,7 +21,6 @@ export interface NativeCatalogSnapshot {
 
 export interface NativeCatalogModelFacts extends NativeModelFacts {
   readonly published?: import("./published-models").NativePublishedModel
-  readonly referencePrice?: import("./reference-prices").NativeReferencePrice
 }
 
 export interface NativeCatalogAdapterOptions {

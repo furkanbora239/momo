@@ -2,9 +2,8 @@
 import { mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { acquireGitPriceRegistry, registryDeadlineMs, registryMaxBytes } from "./price-registry-git"
-import { parseRegistryRates, parseRegistrySnapshot, type PriceRegistrySnapshot } from "./reference-prices"
+import { parseRegistryRates, parseRegistrySnapshot, priceRegistryFreshMs as ttl, priceRegistryMaxAgeMs, type PriceRegistrySnapshot } from "./reference-prices"
 
-const ttl = 24 * 60 * 60 * 1000
 const slotMs = 60 * 60 * 1000
 
 export function priceRegistryNetworkEnabled(env = process.env): boolean {
@@ -24,7 +23,7 @@ export function createNativePriceRegistryReader(options: {
   let pending: Promise<void> | undefined
   let retryAt = -Infinity
 
-  async function read(): Promise<PriceRegistrySnapshot | undefined> {
+  async function readCached(): Promise<PriceRegistrySnapshot | undefined> {
     try {
       const file = await open(path, "r")
       try {
@@ -39,6 +38,12 @@ export function createNativePriceRegistryReader(options: {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") options.onError?.(error)
     }
     return cached?.value
+  }
+
+  async function read(): Promise<PriceRegistrySnapshot | undefined> {
+    const snapshot = await readCached()
+    const age = snapshot ? now() - snapshot.checkedAt : -1
+    return age >= 0 && age < priceRegistryMaxAgeMs ? snapshot : undefined
   }
 
   async function update() {
@@ -92,7 +97,11 @@ export function createNativePriceRegistryReader(options: {
   // Do not await Git when registering the plugin or reading the catalog.
   void refresh()
   return {
-    read,
+    async read() {
+      // Also refresh in long-lived processes; refresh() never delays a reader.
+      void refresh()
+      return read()
+    },
     refresh,
     async dispose() { lifetime.abort(); await pending },
   }

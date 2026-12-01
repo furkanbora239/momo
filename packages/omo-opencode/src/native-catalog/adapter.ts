@@ -44,10 +44,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     const publicModels = models.filter((model) => {
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
       const provider = providers.find((item) => item.id === model.providerID)
-      if (!provider || !isOfficialPublicProvider(provider, model) || published?.inputPricePerMillion !== 0 || published.outputPricePerMillion !== 0) return false
-      const { source, verified } = resolveNativePriceSource(model, options)
-      const own = nativeModelFacts(model, source, verified)
-      return (own.inputPricePerMillion ?? 0) === 0 && (own.outputPricePerMillion ?? 0) === 0
+      return provider !== undefined && isOfficialPublicProvider(provider, model) && published?.inputPricePerMillion === 0 && published.outputPricePerMillion === 0
     }).map((model) => ({ providerID: model.providerID, id: model.id }))
     const publicKeys = new Set(publicModels.map((model) => `${model.providerID}/${model.id}`))
     const publicOnlyProviders = new Set<string>()
@@ -115,14 +112,9 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const publishedPrice = researchedPrice ?? metadataPrice
       const price = researchedPrice ? { source: "provider" as const, verified: true }
         : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
-      const own = resolveNativePriceSource(model, options)
-      const billing = nativeModelFacts(oauth ? { ...model, cost: [] } : model, own.source, own.verified, liveRecord?.contextLength)
-      const fact = !oauth && billing.priceCurrency === "unknown" && publishedPrice
-        ? nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
-        : billing
-      const referencePrice = billing.inputPricePerMillion === undefined || billing.outputPricePerMillion === undefined
-        ? registryPrice(priceRegistry, model, state?.provider)
-        : undefined
+      const fact = oauth ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
+        : nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
+      const referencePrice = registryPrice(priceRegistry, model, state?.provider)
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
       const enriched = { ...fact, ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}) }

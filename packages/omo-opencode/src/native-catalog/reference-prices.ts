@@ -3,6 +3,8 @@ import type { ModelInfo, ProviderInfo } from "@opencode/client"
 
 export const priceRegistryURL = "https://github.com/BerriAI/litellm.git"
 export const priceRegistryFile = "model_prices_and_context_window.json"
+export const priceRegistryFreshMs = 24 * 60 * 60 * 1000
+export const priceRegistryMaxAgeMs = 30 * priceRegistryFreshMs
 
 const transports = {
   openai: { packages: ["openai", "openai/responses"], endpoints: ["https://api.openai.com/v1"], prefix: "" },
@@ -17,6 +19,7 @@ export interface NativeReferencePrice extends Rates {
   readonly currency: "USD"
   readonly source: string
   readonly revision: string
+  readonly checkedAt: number
   /** Upstream commit time, not the date on which an individual tariff changed. */
   readonly asOf: string
 }
@@ -46,9 +49,10 @@ export function parseRegistryRates(payload: unknown): PriceRegistrySnapshot["rat
     const { prefix } = transports[providerID]
     if (!key.startsWith(prefix)) continue
     const modelID = key.slice(prefix.length)
-    // OpenAI and Anthropic direct API entries are bare; do not import aliases,
-    // deployment/tier fields, or provider-prefixed variants as additional keys.
+    // Import only the ordinary text-token base pair. Never convert mixed-unit
+    // rows, and never treat threshold, cache or service tiers as a complete tariff.
     if (!modelID || (prefix === "" && modelID.includes("/"))) continue
+    if (Object.keys(row).some(field => /^(?:input|output)_cost_per_/.test(field) && !/^(?:input|output)_cost_per_token(?:_|$)/.test(field))) continue
     const input = row.input_cost_per_token, output = row.output_cost_per_token
     if (!rate(input) || !rate(output) || !rate(input * 1e6) || !rate(output * 1e6)) continue
     prices[`${providerID}/${modelID}`] = { inputPerMillion: input * 1e6, outputPerMillion: output * 1e6 }
@@ -92,6 +96,6 @@ export function registryPrice(snapshot: PriceRegistrySnapshot | undefined, model
   return {
     ...rates, kind: "public-api-reference", currency: "USD",
     source: `https://github.com/BerriAI/litellm/blob/${snapshot.revision}/${priceRegistryFile}`,
-    revision: snapshot.revision, asOf: snapshot.asOf,
+    revision: snapshot.revision, asOf: snapshot.asOf, checkedAt: snapshot.checkedAt,
   }
 }

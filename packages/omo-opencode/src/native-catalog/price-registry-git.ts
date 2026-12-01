@@ -1,6 +1,6 @@
 // MODIFIED: acquire only the allowlisted public registry file from Git.
 import { spawn } from "node:child_process"
-import { readdirSync, statSync } from "node:fs"
+import { readdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { priceRegistryFile, priceRegistryURL } from "./reference-prices"
 
@@ -79,6 +79,7 @@ export async function acquireGitPriceRegistry(directory: string, previous?: stri
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
+    GIT_NO_LAZY_FETCH: "1",
     LC_ALL: "C",
   }
   const git = (args: string[], outputLimit = 4096) => runGit(directory, env, [
@@ -87,15 +88,15 @@ export async function acquireGitPriceRegistry(directory: string, previous?: stri
     "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
     "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
     "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=10",
-    "-c", "credential.helper=", "-c", "credential.interactive=false",
+    "-c", "credential.helper=", "-c", "credential.interactive=false", "-c", "protocol.version=2",
     "-c", "transfer.unpackLimit=1", "-c", "fetch.fsckObjects=true",
     "-c", "gc.auto=0", "-c", "maintenance.auto=false",
     "-c", `remote.origin.url=${priceRegistryURL}`, "-c", "remote.origin.promisor=true",
     ...args,
   ], deadline, outputLimit, signal)
   await git(["init", "--bare", "--quiet", "--template="])
-  const fetchTip = (depth: string) => git(["fetch", depth, "--filter=blob:none", "--no-tags", "--no-auto-gc", "--no-write-fetch-head", "origin", `refs/heads/main:${tip}`])
-  await fetchTip("--depth=128")
+  const fetchTip = (depth: number, filter: string) => git(["fetch", `--depth=${depth}`, `--filter=${filter}`, "--no-tags", "--no-auto-gc", "--no-write-fetch-head", "origin", `refs/heads/main:${tip}`])
+  await fetchTip(previous ? 128 : 1, "blob:none")
   const [revision, asOf] = (await git(["show", "-s", "--format=%H%n%cI", tip])).trim().split("\n")
   if (!/^[a-f0-9]{40}$/.test(revision) || !Number.isFinite(Date.parse(asOf))) throw new Error("Invalid registry commit")
   if (previous === revision) return { revision, asOf }
@@ -105,14 +106,19 @@ export async function acquireGitPriceRegistry(directory: string, previous?: stri
     catch (error) {
       if ((await git(["rev-parse", "--is-shallow-repository"])).trim() !== "true") throw error
       // Recover longer offline gaps without increasing every routine refresh.
-      await fetchTip("--depth=1024")
+      await fetchTip(1024, "tree:0")
       if ((await git(["rev-parse", tip])).trim() !== revision) throw new Error("Price registry tip changed during ancestry check")
       await checkAncestry()
     }
   }
   const tree = await git(["ls-tree", revision, "--", priceRegistryFile])
-  if (!/^100644 blob [a-f0-9]{40}\t/.test(tree)) throw new Error("Invalid registry blob")
-  const blob = `${revision}:${priceRegistryFile}`
+  const blob = /^100644 blob ([a-f0-9]{40})\t/.exec(tree)?.[1]
+  if (!blob) throw new Error("Invalid registry blob")
+  // Fetch just this blob by OID. Let Git negotiate it outside shallow mode:
+  // blob wants have no commit ancestry, and do not need the staging shallow file.
+  // The staging repository is disposable and no history reads follow this.
+  writeFileSync(join(directory, "shallow"), "")
+  await git(["fetch", `--filter=blob:limit=${registryMaxBytes + 1}`, "--no-tags", "--no-auto-gc", "--no-write-fetch-head", "origin", blob])
   const size = Number((await git(["cat-file", "-s", blob])).trim())
   if (!Number.isSafeInteger(size) || size <= 0 || size > registryMaxBytes) throw new Error("Invalid registry file size")
   return { revision, asOf, raw: await git(["cat-file", "blob", blob], registryMaxBytes) }

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import { createNativePriceRegistryReader, priceRegistryNetworkEnabled } from "./price-registry-reader"
-import { parseRegistryRates, registryPrice, priceRegistryURL, priceRegistryFile } from "./reference-prices"
+import { parseRegistryRates, registryPrice, priceRegistryURL, priceRegistryFile, priceRegistryMaxAgeMs, priceRegistryFreshMs } from "./reference-prices"
+import { nativePriceLines, presentReferencePrice } from "./price-presentation"
 
 const sample = (input = 0, output = 0.0000025) => ({
   sample_spec: {},
@@ -18,9 +19,12 @@ test("converts exact public USD/token to USD/million and rejects rebound and amb
     "openai/looks-similar": { ...sample()["exact-model"] },
     "without-output": { ...sample()["exact-model"], output_cost_per_token: undefined },
     "wrong-currency": { ...sample()["exact-model"], currency: "EUR" },
+    "mixed-unit": { ...sample()["exact-model"], output_cost_per_second: 5 },
+    "per-image": { ...sample()["exact-model"], output_cost_per_token: undefined, output_cost_per_image: 5 },
+    "tiered": { ...sample()["exact-model"], input_cost_per_token_above_100k_tokens: 3 },
     "openrouter/openai/exact-model:free": { ...sample()["exact-model"], litellm_provider: "openrouter" },
   })
-  expect(Object.keys(rates)).toEqual(["openai/exact-model", "openrouter/openai/exact-model:free"])
+  expect(Object.keys(rates)).toEqual(["openai/exact-model", "openai/tiered", "openrouter/openai/exact-model:free"])
   const model = { id: "local-alias", modelID: "exact-model", providerID: "openai" } as ModelInfo
   const provider = { id: "openai", package: "@opencode/ai/providers/openai/responses" } as ProviderInfo
   const registry = { rates, revision: "a".repeat(40), asOf: "2026-01-01", checkedAt: 0 }
@@ -28,6 +32,14 @@ test("converts exact public USD/token to USD/million and rejects rebound and amb
     inputPerMillion: 0, outputPerMillion: 2.5, kind: "public-api-reference", currency: "USD",
     source: `https://github.com/BerriAI/litellm/blob/${registry.revision}/${priceRegistryFile}`,
   })
+  const tiered = registryPrice(registry, { ...model, modelID: "tiered" }, provider)
+  expect(presentReferencePrice(tiered, 0)).toMatchObject({ inputPerMillion: 0, outputPerMillion: 2.5, stale: false })
+  expect(presentReferencePrice(tiered, priceRegistryFreshMs)?.stale).toBe(true)
+  expect(presentReferencePrice(tiered, priceRegistryMaxAgeMs)).toBeUndefined()
+  const lines = nativePriceLines({ referencePrice: { ...tiered, checkedAt: Date.now() }, priceSource: "models.dev", inputPricePerMillion: 0, outputPricePerMillion: 0 })
+  expect(lines[0]).toContain("$0/$2.5")
+  expect(lines[0]).toContain("base ref")
+  expect(lines[1]).toContain("models.dev")
   expect(registryPrice(registry, { ...model, modelID: "looks-similar" }, provider)).toBeUndefined()
   expect(registryPrice(registry, { ...model, providerID: "other" }, provider)).toBeUndefined()
   expect(registryPrice(registry, { ...model, modelID: "exact-model:free" }, provider)).toBeUndefined()
@@ -71,11 +83,13 @@ exec '${gitBinary}' -c protocol.file.allow=always -c 'url.file://${repo}.instead
 `, { mode: 0o700 })
     process.env.PATH = `${bin}:${previousPath}`
     const a = reader(), b = reader()
+    const observer = createNativePriceRegistryReader({ ...options, network: false })
     expect(await a.read()).toBeUndefined()
     await Promise.all([a.refresh(), b.refresh()])
-    expect((await a.read())?.revision).toBe(first)
+    await Promise.all([a.dispose(), b.dispose()])
+    expect((await observer.read())?.revision).toBe(first)
     await reader().refresh()
-    expect(await readFile(log, "utf8")).toBe("fetch\n")
+    expect(await readFile(log, "utf8")).toBe("fetch\nfetch\n")
 
     now += 86_400_000
     const tree = git("rev-parse", "HEAD^{tree}")
@@ -86,24 +100,31 @@ exec '${gitBinary}' -c protocol.file.allow=always -c 'url.file://${repo}.instead
     git("reset", "-q", "--hard", parent)
     const second = await commit(sample(0.000001))
     await reader().refresh()
-    expect((await a.read())?.revision).toBe(second)
+    expect((await observer.read())?.revision).toBe(second)
 
     now += 86_400_000
     await commit({ broken: true })
     await reader().refresh()
-    expect((await a.read())?.revision).toBe(second)
+    expect((await observer.read())?.revision).toBe(second)
     expect(reported).toHaveLength(1)
     git("reset", "-q", "--hard", first)
-    await commit(sample(0.000003))
+    const replacement = await commit(sample(0.000003))
     now += 3_600_000
     await reader().refresh()
-    expect((await a.read())?.revision).toBe(second)
+    expect((await observer.read())?.revision).toBe(second)
     expect(reported).toHaveLength(2)
 
+    now += priceRegistryMaxAgeMs
+    const expired = createNativePriceRegistryReader({ ...options, network: false })
+    expect(await expired.read()).toBeUndefined()
+    await reader().refresh()
+    expect((await observer.read())?.revision).toBe(replacement)
+
     now += 3_600_000
+    now += priceRegistryFreshMs
     await rm(repo, { recursive: true })
     await reader().refresh()
-    expect((await a.read())?.revision).toBe(second)
+    expect((await observer.read())?.revision).toBe(replacement)
     expect(reported).toHaveLength(3)
 
     now += 3_600_000
@@ -112,11 +133,11 @@ exec '${gitBinary}' -c protocol.file.allow=always -c 'url.file://${repo}.instead
     const offline = createNativePriceRegistryReader({ ...options, network: false })
     await offline.refresh()
     expect(reported).toHaveLength(3)
-    expect((await offline.read())?.revision).toBe(second)
+    expect((await offline.read())?.revision).toBe(replacement)
     await reader().refresh()
     expect(reported).toHaveLength(4)
-    expect((await a.read())?.revision).toBe(second)
-    expect((await readFile(log, "utf8")).match(/fetch/g)).toHaveLength(6)
+    expect((await observer.read())?.revision).toBe(replacement)
+    expect((await readFile(log, "utf8")).match(/fetch/g)).toHaveLength(11)
   } finally {
     if (previousPath === undefined) delete process.env.PATH
     else process.env.PATH = previousPath
