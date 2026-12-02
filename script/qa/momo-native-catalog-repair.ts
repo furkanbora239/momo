@@ -51,7 +51,7 @@ const jev = Bun.serve({ port: 0, fetch: async request => {
   const selected = JSON.stringify(body.state).includes("RECOVERY_TASK_OTHER_MODEL") ? "m3" : JSON.stringify(body.state).includes("PRIVACY_TASK") ? "m1" : JSON.stringify(body.state).includes("BOUND_TASK") ? "m2" : "m0"
   const questions = body.questions as Record<string, { criteria: Record<string, string> }>
   const answers = Object.fromEntries(Object.entries(questions).map(([name, question]) => {
-    const choice = name === "role" ? "worker" : name === "lane" ? "direct" : name === "group" ? Object.entries(question.criteria).find(([, facts]) => facts.includes(`"id":"${selected}"`))?.[0] : `worker|catalog-qa/${selected}`
+    const choice = name === "role" ? "worker" : name === "topology" ? "direct" : name === "group" ? Object.entries(question.criteria).find(([, facts]) => facts.includes(`"id":"${selected}"`))?.[0] : `worker|catalog-qa/${selected}`
     if (!choice || !(choice in question.criteria)) throw new Error(`Fixture cannot answer ${name} for ${selected}`)
     return [name, { type: "choice", choice, confidence: .99, probabilities: { [choice]: 1 } }]
   }))

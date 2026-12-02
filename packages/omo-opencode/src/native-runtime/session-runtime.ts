@@ -18,6 +18,7 @@ type NativeSessionMetadata = {
 export type NativeSessionRuntime = NativeTaskRuntime & {
   onFormEvent(event: V2Event): Promise<boolean>
   askParent(sessionID: string, prompt: string, options: string[] | undefined, signal: AbortSignal): Promise<unknown>
+  currentUserTurn(sessionID: string): Promise<{ id: string; text: string } | undefined>
 }
 
 export function createNativeSessionRuntime(input: {
@@ -54,6 +55,15 @@ export function createNativeSessionRuntime(input: {
     const role = input.resolveOwnedRole(session)
     if (role === undefined) throw new Error("Only sessions running an installed momo agent can create native tasks")
     return { role, rootSessionID: session.id, ...(model ? { model } : {}) }
+  }
+
+  async function currentUserTurn(sessionID: string): Promise<{ id: string; text: string } | undefined> {
+    const session = await ownedSession(sessionID)
+    if (session.parentID !== undefined) return undefined
+    const messages = await (await client()).session.context({ sessionID })
+    const latest = messages.filter(message => message.type === "user").at(-1)
+    if (latest === undefined) return undefined
+    return { id: latest.id, text: latest.text }
   }
 
   async function createSession(args: Parameters<NativeTaskRuntime["createSession"]>[0]): Promise<{ sessionID: string }> {
@@ -167,10 +177,15 @@ export function createNativeSessionRuntime(input: {
     const messageID = deliveryMessageID(args.taskID)
     const api = await client()
     if (await inspectDelivery({ parentSessionID: args.parentSessionID, messageID }) === "delivered") return { status: "delivered" }
-    if (task.parentSessionID === task.rootSessionID && (await api.session.inbox.list({ sessionID: args.parentSessionID })).some(item => item.id === messageID)) {
-      await admitModelRequest(args.parentSessionID)
-      await api.session.inbox.update({ sessionID: args.parentSessionID, inboxID: messageID, delivery: "steer" })
-      return { status: "admitted" }
+    if (task.parentSessionID === task.rootSessionID && await nativeChildResultDelivered(api, args.parentSessionID, task, args.result)) return { status: "delivered" }
+    if (task.parentSessionID === task.rootSessionID) {
+      const queued = (await api.session.inbox.list({ sessionID: args.parentSessionID })).find(item => item.id === messageID)
+      if (queued?.delivery === "steer") return { status: "admitted" }
+      if (queued !== undefined) {
+        await admitModelRequest(args.parentSessionID)
+        await api.session.inbox.update({ sessionID: args.parentSessionID, inboxID: messageID, delivery: "steer" })
+        return { status: "admitted" }
+      }
     }
     if (task.parentSessionID === task.rootSessionID) await admitModelRequest(args.parentSessionID)
     await api.session.synthetic({
@@ -183,6 +198,24 @@ export function createNativeSessionRuntime(input: {
       resume: task.parentSessionID === task.rootSessionID,
     })
     return { status: "admitted" }
+  }
+
+  async function nativeChildResultDelivered(api: NativeV2Client, parentSessionID: string, task: NativeTask, result: string): Promise<boolean> {
+    if (!task.sessionID || task.state !== "succeeded" || task.result !== result || task.attempts !== 1) return false
+    const opening = `<background-result kind="subagent" sessionID="${task.sessionID}" state="completed" description="momo task ${task.id}">\n`
+    const closing = "\n</background-result>"
+    try {
+      const messages = await api.session.context({ sessionID: parentSessionID })
+      return messages.some((message) => message.type === "synthetic" &&
+        message.metadata?.source === "subagent" &&
+        message.metadata?.childID === task.sessionID &&
+        message.metadata?.state === "completed" &&
+        message.text.startsWith(opening) &&
+        message.text.endsWith(closing) &&
+        message.text.slice(opening.length, -closing.length).trim() === result.trim())
+    } catch (_error) {
+      return false
+    }
   }
 
   async function inspectDelivery(args: { parentSessionID: string; messageID: string }): Promise<"missing" | "admitted" | "delivered"> {
@@ -317,7 +350,8 @@ export function createNativeSessionRuntime(input: {
     await ownedSession(args.sessionID)
     const messageID = childrenWakeMessageID(args.taskID, args.wakeID ?? args.message)
     const api = await client()
-    if (await inspectDelivery({ parentSessionID: args.sessionID, messageID }) === "delivered") return { status: "delivered" }
+    const existing = await inspectDelivery({ parentSessionID: args.sessionID, messageID })
+    if (existing !== "missing") return { status: existing === "delivered" ? "delivered" : "admitted" }
     const ids = new Set((args.childTaskIDs ?? []).map(deliveryMessageID))
     for (const item of await api.session.inbox.list({ sessionID: args.sessionID })) {
       if (ids.has(item.id)) await api.session.inbox.cancel({ sessionID: args.sessionID, inboxID: item.id })
@@ -375,6 +409,7 @@ export function createNativeSessionRuntime(input: {
 
   return {
     resolveCaller,
+    currentUserTurn,
     createSession,
     start,
     inspect,

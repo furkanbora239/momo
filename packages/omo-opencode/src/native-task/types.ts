@@ -1,4 +1,7 @@
 export type NativeTaskKind = "task" | "consultation"
+export type NativeObjectiveCriterion = { id: string; text: string; verdict: "pending" | "accepted" | "revision_needed" | "blocked"; evidenceTaskID?: string; reviewOwnerTaskID?: string; evidence?: string[]; deficiencies?: string[] }
+export type NativeObjective = { text: string; criteria: NativeObjectiveCriterion[]; constraints: string[]; options: string[]; phase: "active" | "revision_needed" | "blocked" | "accepted" }
+export type NativeObjectiveContext = { text: string; criteria: { id: string; text: string }[]; constraints: string[]; options: string[] }
 export type NativeTaskState =
   | "awaiting_selection"
   | "queued"
@@ -33,6 +36,7 @@ export type NativeCandidate = {
 }
 
 export type NativeRouteInput = {
+  topology?: "direct" | "department"
   decisionId?: string
   prompt: string
   scope?: string
@@ -47,8 +51,8 @@ export type NativeRouteInput = {
 }
 
 export type NativeRouteResult =
-  | { kind: "selected"; decisionId: string; role: NativeTaskRole; model: NativeModelRef }
-  | { kind: "awaiting_selection"; decisionId: string; reason: string; candidates: readonly NativeCandidate[] }
+  | { kind: "selected"; decisionId: string; role: NativeTaskRole; model: NativeModelRef; topology?: "direct" | "department"; rationale?: string }
+  | { kind: "awaiting_selection"; decisionId: string; reason: string; candidates: readonly NativeCandidate[]; topology?: "direct" | "department"; rationale?: string }
   | { kind: "unavailable"; reason: string }
 
 export type NativeTaskRouter = {
@@ -103,6 +107,18 @@ export type NativeFailedWorkerAttempt = {
 export type NativeTask = {
   id: string
   rootTaskID: string
+  objective?: NativeObjective
+  objectiveContext?: NativeObjectiveContext
+  topology?: "direct" | "department"
+  topologyRationale?: string
+  revisionOfTaskID?: string
+  revisionEvidenceTaskID?: string
+  revisionKey?: string
+  revisionSequence?: number
+  criterionIDs?: string[]
+  userTurnID?: string
+  createRequestFingerprint?: string
+  objectiveSource?: "user_turn" | "assignment"
   parentTaskID?: string
   rootSessionID: string
   parentSessionID: string

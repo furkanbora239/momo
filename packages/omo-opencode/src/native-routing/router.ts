@@ -21,6 +21,9 @@ import { isJevAnswer } from "./jev-answer-validation"
 import { nativeJevFailureAdmission, nativeJevFailureEvidence, nativeJevFailureNotSent } from "./jev-adapter"
 import { allowedRoles, validateInput } from "./role-policy"
 import { workerPriceCeiling, workerReplacementCandidates } from "./worker-replacement-policy"
+import { topologyFromFailure } from "./topology-failure"
+
+const departmentRole = (role: NativeRole): boolean => role === "planner" || role === "executor" || role === "reviewer"
 
 export function createNativeRouter(deps: NativeRouterDeps) {
   const config = deps.config ?? {}
@@ -82,7 +85,8 @@ export function createNativeRouter(deps: NativeRouterDeps) {
   }
 
   async function snapshot(input: NativeRouteInput): Promise<NativeCandidate[]> {
-    const roles = allowedRoles(input)
+    const revisionRole = input.revisionOfTaskID && input.sourceDecisionID ? byDecision.get(input.sourceDecisionID)?.selected?.role : undefined
+    const roles = revisionRole ? allowedRoles(input).filter(role => role === revisionRole) : allowedRoles(input)
     const advisorConsultation = input.kind === "consultation"
     if (advisorConsultation && advisorModels().length === 0) return []
     const catalogFacts = await deps.catalog.listAvailable()
@@ -167,6 +171,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       probabilities,
       status,
       reason,
+      topologyDecision: request.input.topology ? { lane: request.input.topology, source: "caller", rationale: "Caller requested ownership topology for the full objective." } : undefined,
     }
   }
 
@@ -182,9 +187,11 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
   function sameBrief(left: NativeRouteInput, right: NativeRouteInput): boolean {
     return left.prompt === right.prompt && left.scope === right.scope && left.acceptance === right.acceptance &&
+      left.topology === right.topology &&
       left.parentRole === right.parentRole && left.rootSessionID === right.rootSessionID &&
       left.parentSessionID === right.parentSessionID && left.kind === right.kind &&
       left.requiredRole === right.requiredRole &&
+      left.revisionOfTaskID === right.revisionOfTaskID && left.sourceDecisionID === right.sourceDecisionID &&
       JSON.stringify(left.excludedAdvisors ?? []) === JSON.stringify(right.excludedAdvisors ?? []) &&
       left.requiredContextLength === right.requiredContextLength &&
       JSON.stringify(left.requiredCapabilities ?? []) === JSON.stringify(right.requiredCapabilities ?? [])
@@ -196,12 +203,14 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     }
     if (record.selected && record.status !== "awaiting_selection") return {
       kind: "selected", decisionId: record.decisionId, role: record.selected.role, model: record.selected.model,
+      topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale,
     }
     return {
       kind: "awaiting_selection",
       decisionId: record.decisionId,
       reason: record.reason ?? "routing decision is awaiting caller selection",
       candidates: record.choiceCandidates ?? record.request.candidates,
+      topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale ?? (record.request.input.kind === "task" && record.request.input.parentRole === "orchestrator" ? "Objective topology is unknown; caller must choose ownership." : undefined),
     }
   }
 
@@ -209,6 +218,15 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     await ensureLoaded()
     const invalid = validateInput(input)
     if (invalid) return { kind: "unavailable", reason: invalid }
+    if (input.revisionOfTaskID !== undefined || input.sourceDecisionID !== undefined && input.topology === "department") {
+      const source = input.sourceDecisionID ? byDecision.get(input.sourceDecisionID) : undefined
+      if (!source?.selected?.taskId || !input.revisionOfTaskID || source.selected.taskId !== input.revisionOfTaskID ||
+          !departmentRole(source.selected.role) || input.topology !== "department" || input.requiredRole !== undefined ||
+          source.request.input.rootSessionID !== input.rootSessionID ||
+          source.request.input.parentSessionID !== input.parentSessionID || source.request.input.kind !== "task") {
+        return { kind: "unavailable", reason: "department revision requires a matching dispatched source assignment in the same root" }
+      }
+    }
     const decisionId = input.decisionId ?? createId()
     const inflight = inflightRoutes.get(decisionId)
     if (inflight) {
@@ -245,7 +263,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       if (error instanceof NativeJevAccountingPersistenceError) throw error
       const reason = `jev catalog preparation unavailable: ${error instanceof Error ? error.message : String(error)}`
       await setRecord({ ...pending, reason, jevFailure: { message: reason } })
-      return { kind: "awaiting_selection", decisionId, reason, candidates }
+      return { kind: "awaiting_selection", decisionId, reason, candidates, topology: input.topology, rationale: pending.topologyDecision?.rationale }
     }
     const jevResult = await serialJev(async (): Promise<{ answer?: NativeJevAnswer; rawResponse?: unknown; failure?: unknown }> => {
       if (now() < openUntil) return { failure: new Error("jev circuit breaker is open") }
@@ -272,55 +290,71 @@ export function createNativeRouter(deps: NativeRouterDeps) {
           await persistBreaker()
         }
         const message = failure instanceof Error ? failure.message : String(failure)
-        const reason = message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`
+        const baseReason = message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`
+        const recovered = topologyFromFailure(failure)
+        const lane = input.topology ?? recovered?.lane
+        const topologyDecision = lane ? { lane, source: input.topology ? "caller" as const : "jev" as const, confidence: recovered?.confidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : recovered?.rationale } : undefined
+        const live = await snapshot(input)
+        const choices = lane ? live.filter(item => lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)) : live
+        const reason = baseReason
         rawResponse = nativeJevFailureEvidence(failure) ?? rawResponse
-        await setRecord({ ...pending, jevAttempted: !notSent, jevUsage: billing, reason, choiceCandidates: candidates, jevFailure: { message: reason, rawResponse } })
+        await setRecord({ ...pending, jevAttempted: !notSent, jevUsage: billing, reason, topologyDecision, choiceCandidates: choices, jevFailure: { message: reason, rawResponse } })
         return { failure, rawResponse }
       }
     })
     if (!jevResult.answer) {
-      const message = jevResult.failure instanceof Error ? jevResult.failure.message : String(jevResult.failure)
-      const reason = message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`
-      const record = byDecision.get(decisionId) ?? pending
-      if (record.reason !== reason) await setRecord({ ...record, reason, choiceCandidates: candidates, jevFailure: { message: reason, rawResponse: jevResult.rawResponse } })
-      return { kind: "awaiting_selection", decisionId, reason, candidates }
+      let record = byDecision.get(decisionId) ?? pending
+      if (!record.jevFailure) {
+        const message = jevResult.failure instanceof Error ? jevResult.failure.message : String(jevResult.failure)
+        const reason = message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`
+        record = { ...record, reason, jevFailure: { message: reason, rawResponse: jevResult.rawResponse } }
+        await setRecord(record)
+      }
+      const choices = record.choiceCandidates ?? candidates
+      if (choices.length === 0) {
+        const reason = `no eligible available ${record.topologyDecision?.lane ?? "task"} candidates after Jev routing`
+        await setRecord({ ...record, status: "unavailable", reason })
+        return { kind: "unavailable", decisionId, reason }
+      }
+      return { kind: "awaiting_selection", decisionId, reason: record.reason ?? "Jev unavailable", candidates: choices, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale ?? (input.kind === "task" && input.parentRole === "orchestrator" ? "Objective topology is unknown; caller must choose ownership." : undefined) }
     }
     const answer = jevResult.answer
+    const topology = input.topology ?? (input.parentRole === "orchestrator" && input.kind === "task" ? answer.lane : undefined)
+    const topologyDecision = topology ? { lane: topology, source: input.topology ? "caller" as const : "jev" as const, confidence: answer.laneConfidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : answer.topologyRationale } : undefined
     const refreshedCandidates = await snapshot(input)
-    const refreshedRecordCandidates = refreshedCandidates
-    const candidate = refreshedCandidates.find((item) => item.role === answer.role && sameModel(item.model, answer.model))
+    const topologyCandidates = topology ? refreshedCandidates.filter(item => topology === "department" ? departmentRole(item.role) : !departmentRole(item.role)) : refreshedCandidates
+    const candidate = topologyCandidates.find((item) => item.role === answer.role && sameModel(item.model, answer.model))
+    if (topologyCandidates.length === 0) {
+      const reason = `no eligible available ${topology ?? "task"} candidates after Jev routing`
+      const record = { ...makeRecord(request, "unavailable", reason, answer, answer.probabilities), topologyDecision, candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }] }
+      await setRecord(record)
+      return { kind: "unavailable", decisionId, reason }
+    }
 
     const probabilities = answer.probabilities ?? {}
     const validConfidence = Number.isFinite(answer.confidence) && answer.confidence >= 0 && answer.confidence <= 1
     const confidence = Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
-    const departmentRoles = new Set<NativeRole>(["planner", "executor", "reviewer"])
-    const expectedLane = candidate && departmentRoles.has(candidate.role) ? "department" : "direct"
+    const expectedLane = candidate && departmentRole(candidate.role) ? "department" : "direct"
     const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && allowedRoles(input).includes(candidate.role) &&
       (input.requiredRole !== undefined ? answer.role === input.requiredRole : input.kind !== "consultation" ? answer.role !== "advisor" : answer.role === "advisor") &&
       answer.lane === expectedLane
     if (!decisionValid || confidence < threshold) {
-      const uncertain = rankUncertainCandidates(refreshedCandidates, probabilities)
+      const uncertain = rankUncertainCandidates(topologyCandidates, probabilities)
       const reason = !decisionValid ? "jev returned an ineligible candidate" : `jev confidence ${confidence.toFixed(3)} is below ${threshold}`
-      const choices = uncertain.length ? uncertain : refreshedCandidates.slice(0, 3)
-      const record = { ...makeRecord(request, "awaiting_selection", reason, answer, probabilities), candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: refreshedCandidates }], choiceCandidates: choices }
+      const choices = uncertain.length ? uncertain : topologyCandidates.slice(0, 3)
+      const record = { ...makeRecord(request, "awaiting_selection", reason, answer, probabilities), topologyDecision, candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }], choiceCandidates: choices }
       await setRecord(record)
-      return { kind: "awaiting_selection", decisionId, reason, candidates: choices }
+      return { kind: "awaiting_selection", decisionId, reason, candidates: choices, topology, rationale: topologyDecision?.rationale }
     }
 
     if (!candidate) {
-      if (refreshedCandidates.length === 0) {
-        const reason = "no eligible available models after Jev routing"
-        const record = { ...makeRecord(request, "unavailable", reason, answer, probabilities), candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: refreshedCandidates }] }
-        await setRecord(record)
-        return { kind: "unavailable", decisionId, reason }
-      }
-      const record = { ...makeRecord(request, "awaiting_selection", "selected model became unavailable during Jev routing", answer, probabilities), candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: refreshedCandidates }], choiceCandidates: refreshedCandidates }
+      const record = { ...makeRecord(request, "awaiting_selection", "selected model became unavailable during Jev routing", answer, probabilities), topologyDecision, candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }], choiceCandidates: topologyCandidates }
       await setRecord(record)
-      return { kind: "awaiting_selection", decisionId, reason: record.reason ?? "candidate unavailable", candidates: refreshedCandidates }
+      return { kind: "awaiting_selection", decisionId, reason: record.reason ?? "candidate unavailable", candidates: topologyCandidates, topology, rationale: topologyDecision?.rationale }
     }
-    const record = { ...makeRecord(request, "selected", undefined, answer, probabilities), candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: refreshedCandidates }], selected: { role: candidate.role, model: candidate.model, by: "jev" as const } }
+    const record = { ...makeRecord(request, "selected", undefined, answer, probabilities), topologyDecision, candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }], selected: { role: candidate.role, model: candidate.model, by: "jev" as const } }
     await setRecord(record)
-    return { kind: "selected", decisionId, role: candidate.role, model: candidate.model }
+    return { kind: "selected", decisionId, role: candidate.role, model: candidate.model, topology, rationale: topologyDecision?.rationale }
   }
 
   async function select(decisionId: string, modelRef: NativeModelRef, role: NativeRole, callerSessionID: string): Promise<NativeRouteResult> {
@@ -330,7 +364,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       if (!record) return { kind: "unavailable", reason: "routing decision does not exist" }
       if (record.request.input.parentSessionID !== callerSessionID) return { kind: "unavailable", reason: "caller does not own this routing decision" }
       if (record.status !== "awaiting_selection") return { kind: "unavailable", reason: "routing decision is no longer awaiting selection" }
-      const refreshedCandidates = await snapshot(record.request.input)
+      const refreshedCandidates = (await snapshot(record.request.input)).filter(item => record.topologyDecision?.lane === undefined || (record.topologyDecision.lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)))
       const offered = record.choiceCandidates ?? record.request.candidates
       const presentedCandidates = refreshedCandidates.filter((candidate) => offered.some((option) =>
         option.role === candidate.role && sameModel(option.model, candidate.model)))
@@ -343,11 +377,11 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         if (choices.length === 0) return { kind: "unavailable", reason: "no eligible available models" }
         const refreshed = { ...record, candidateSnapshots: snapshots, choiceCandidates: choices, status: "awaiting_selection" as const, reason: "selection is not among the current offered candidates; choose from refreshed candidates" }
         await setRecord(refreshed)
-        return { kind: "awaiting_selection", decisionId, reason: refreshed.reason ?? "selection unavailable", candidates: choices }
+        return { kind: "awaiting_selection", decisionId, reason: refreshed.reason ?? "selection unavailable", candidates: choices, topology: refreshed.topologyDecision?.lane, rationale: refreshed.topologyDecision?.rationale }
       }
       const selected = { ...record, candidateSnapshots: snapshots, status: "selected" as const, selected: { role, model: candidate.model, by: "caller" as const }, reason: undefined }
       await setRecord(selected)
-      return { kind: "selected", decisionId, role, model: candidate.model }
+      return { kind: "selected", decisionId, role, model: candidate.model, topology: selected.topologyDecision?.lane, rationale: selected.topologyDecision?.rationale }
     })
   }
 
@@ -398,13 +432,13 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       const record = byDecision.get(decisionId)
       if (!record || record.request.input.parentSessionID !== callerSessionID) return { kind: "unavailable", reason: "caller does not own this routing decision" }
       if (record.status !== "selected" || !record.selected) return { kind: "unavailable", reason: "routing decision is not selected" }
-      const live = await snapshot(record.request.input)
+      const live = (await snapshot(record.request.input)).filter(item => record.topologyDecision?.lane === undefined || (record.topologyDecision.lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)))
       const choices = eligibleForRecordedDecision(record, live)
       const snapshots = [...record.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "selection-revalidation" as const, candidates: choices }]
       const candidate = choices.find((item) => item.role === record.selected?.role && sameModel(item.model, record.selected.model))
       if (candidate) {
         await setRecord({ ...record, candidateSnapshots: snapshots })
-        return { kind: "selected", decisionId, role: candidate.role, model: candidate.model }
+        return { kind: "selected", decisionId, role: candidate.role, model: candidate.model, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale }
       }
       if (choices.length === 0) {
         await setRecord({ ...record, status: "awaiting_selection", candidateSnapshots: snapshots, reason: "selected model is unavailable and no eligible models remain" })
@@ -412,7 +446,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       }
       const refreshed = { ...record, status: "awaiting_selection" as const, candidateSnapshots: snapshots, reason: "selected model is no longer available; choose from refreshed candidates" }
       await setRecord(refreshed)
-      return { kind: "awaiting_selection", decisionId, reason: refreshed.reason, candidates: choices }
+      return { kind: "awaiting_selection", decisionId, reason: refreshed.reason, candidates: choices, topology: refreshed.topologyDecision?.lane, rationale: refreshed.topologyDecision?.rationale }
     })
   }
 

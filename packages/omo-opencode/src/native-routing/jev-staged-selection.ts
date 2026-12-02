@@ -1,6 +1,7 @@
 import { NativeJevUsageError } from "./jev-usage"
 import { hasValidProbabilityMass } from "./probability-mass"
 import { presentReferencePrice } from "../native-catalog/price-presentation"
+import { NativeTopologyFailure, type NativeTopologyDecision } from "./topology-failure"
 import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type { NativeCandidate, NativeJevAnswer, NativeJevRequest } from "./types"
 
@@ -49,19 +50,32 @@ export function validatedJevChoice(result: JevCallResult, name: string, criteria
 /** Hierarchical conditional selection keeps every eligible model represented at each split. */
 export async function stagedNativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
   const stages: { questionNames: string[]; result: JevCallResult }[] = []
+  let topologyDecision: NativeTopologyDecision | undefined
   async function ask(questions: JevQuestionSet, context: Record<string, unknown> = {}) {
     const result = await client.ask(JSON.stringify({ decisionId: request.decisionId, input: request.input, allowedRoles: request.allowedRoles, outcomes: request.outcomes, instructions: request.instructions, selectionStage: context }), questions)
     stages.push({ questionNames: Object.keys(questions), result })
     return result
   }
   try {
-    const roles = Object.fromEntries([...new Set(request.candidates.map((candidate) => candidate.role))].map((role) => [role, nativeRoleDescriptions[role] ?? role]))
-    const lanes = { direct: "One selected role handles the task directly.", department: "A planner, executor, or reviewer lead coordinates worker children." }
-    const roleResult = await ask({ role: { type: "choice", instructions: "Choose the role whose runtime permissions meet the request.", criteria: roles }, lane: { type: "choice", instructions: "Choose the lane compatible with the chosen role.", criteria: lanes } })
+    const rootTask = request.input.kind === "task" && request.input.parentRole === "orchestrator" && request.input.requiredRole === undefined
+    let lane: "direct" | "department" = request.input.topology ?? "direct"
+    let laneConfidence = 1
+    if (request.input.topology) topologyDecision = { lane, confidence: 1, rationale: "Caller requested ownership topology for the full objective." }
+    if (rootTask && request.input.topology === undefined) {
+      const lanes = { direct: "A bounded task one worker can complete and check.", department: "A lead owns the full objective across related phases, independent validation or iterative improvement." }
+      const result = await ask({ topology: { type: "choice", instructions: "Decide ownership for the intact objective before role and model selection.", criteria: lanes } })
+      const selected = validatedJevChoice(result, "topology", lanes)
+      lane = selected.choice as "direct" | "department"
+      laneConfidence = selected.confidence
+      topologyDecision = { lane, confidence: selected.confidence, rationale: `Jev assigned ${lane} ownership before role and model selection.` }
+    }
+    const eligible = rootTask ? request.candidates.filter(candidate => lane === "department" ? ["planner", "executor", "reviewer"].includes(candidate.role) : !["planner", "executor", "reviewer"].includes(candidate.role)) : request.candidates
+    if (!eligible.length) throw new Error(`no eligible ${lane} candidates`)
+    const roles = Object.fromEntries([...new Set(eligible.map((candidate) => candidate.role))].map((role) => [role, nativeRoleDescriptions[role] ?? role]))
+    const roleResult = await ask({ role: { type: "choice", instructions: "Choose the role whose runtime permissions meet the request.", criteria: roles } })
     const role = validatedJevChoice(roleResult, "role", roles)
-    const lane = validatedJevChoice(roleResult, "lane", lanes)
-    let confidence = Math.min(role.confidence, lane.confidence)
-    let candidates = request.candidates.filter((candidate) => candidate.role === role.choice)
+    let confidence = Math.min(role.confidence, laneConfidence)
+    let candidates = eligible.filter((candidate) => candidate.role === role.choice)
     while (candidates.length > JEV_CHOICE_LIMIT) {
       const size = Math.ceil(candidates.length / JEV_CHOICE_LIMIT)
       const groups = Array.from({ length: Math.ceil(candidates.length / size) }, (_, index) => candidates.slice(index * size, (index + 1) * size))
@@ -77,12 +91,13 @@ export async function stagedNativeAnswer(client: JevClient, request: NativeJevRe
     const candidate = candidates.find((item) => key(item) === selected.choice)!
     return {
       role: candidate.role, model: candidate.model, confidence: Math.min(confidence, selected.confidence), probabilities: selected.probabilities,
-      lane: lane.choice as "direct" | "department", laneConfidence: lane.confidence,
+      lane, laneConfidence,
+      topologyRationale: request.input.topology ? "Caller requested ownership topology for the full objective." : lane === "department" ? "Jev assigned the intact objective to a department before role and model selection." : "Jev assigned the bounded objective directly before role and model selection.",
       source: { contract: "hierarchical-conditional-v1", probabilityScope: "selected-role-and-group", stages },
       usage: { inputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.inputTokens, 0), outputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.outputTokens, 0), costUsd: stages.reduce((sum, stage) => sum + stage.result.costUsd, 0) },
     }
   } catch (error) {
     const usage = stages.length ? { inputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.inputTokens, 0), outputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.outputTokens, 0), costUsd: stages.reduce((sum, stage) => sum + stage.result.costUsd, 0) } : undefined
-    throw new NativeJevUsageError(error, usage)
+    throw new NativeJevUsageError(topologyDecision ? new NativeTopologyFailure(error, topologyDecision) : error, usage)
   }
 }

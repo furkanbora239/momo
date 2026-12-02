@@ -213,23 +213,27 @@ async function startFixtures(): Promise<void> {
   jevServer = createHttpServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1")
     if (request.method !== "POST" || !url.pathname.endsWith("/systemone")) return sendJson(response, 404, { error: "unsupported local Jev endpoint" })
-    const body = await jsonBody(request) as { state?: unknown; questions?: { candidate?: { criteria?: CandidateCriteria }; lane?: { criteria?: Record<string, string> } } }
+    const body = await jsonBody(request) as { state?: unknown; questions?: Record<string, { criteria?: CandidateCriteria }> }
     await recordLine(jevLog, body)
-    const criteria = body.questions?.candidate?.criteria ?? {}
-    const state = typeof body.state === "string" ? JSON.parse(body.state) as { input?: { prompt?: string } } : body.state as { input?: { prompt?: string } } | undefined
-    const department = /^MOMO_LIFECYCLE_(?:RESTART|CANCEL)_DEPARTMENT$/.test(state?.input?.prompt ?? "")
-    let key: string
+    const state = typeof body.state === "string" ? JSON.parse(body.state) as { brief?: { prompt?: string }; input?: { prompt?: string } } : body.state as { brief?: { prompt?: string }; input?: { prompt?: string } } | undefined
+    const department = /^MOMO_LIFECYCLE_(?:RESTART|CANCEL)_DEPARTMENT$/.test(state?.brief?.prompt ?? state?.input?.prompt ?? "")
+    const answers: Record<string, { type: "choice"; choice: string; confidence: number; probabilities: Record<string, number> }> = {}
     try {
-      key = department ? `planner|${fakeProviderID}/${freeID}` : chooseJevCandidate(criteria)
-      if (!(key in criteria)) throw new Error(`Fixture selection unavailable: ${key}`)
+      for (const [name, question] of Object.entries(body.questions ?? {})) {
+        const criteria = question.criteria ?? {}
+        const keys = Object.keys(criteria)
+        const choice = name === "topology" ? department ? "department" : "direct"
+          : name === "role" ? department ? "planner" : keys.includes("worker") ? "worker" : keys[0]
+          : name === "candidate" ? department ? `planner|${fakeProviderID}/${freeID}` : chooseJevCandidate(criteria)
+          : keys.at(-1)
+        if (!choice || !(choice in criteria)) throw new Error(`Fixture selection unavailable: ${name}=${choice}`)
+        answers[name] = { type: "choice", choice, confidence: 0.99, probabilities: { [choice]: 1 } }
+      }
     } catch (error) {
       sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
       return
     }
-    sendJson(response, 200, { model: "local-jev-fixture", answers: {
-      candidate: { type: "choice", choice: key, confidence: 0.99, probabilities: { [key]: 1 } },
-      lane: { type: "choice", choice: department ? "department" : "direct", confidence: 0.99, probabilities: { [department ? "department" : "direct"]: 1 } },
-    }, usage: { input_tokens: 19, output_tokens: 5 } })
+    sendJson(response, 200, { model: "local-jev-fixture", answers, usage: { input_tokens: 19, output_tokens: 5 } })
   })
   await new Promise<void>((resolve, reject) => { jevServer?.once("error", reject); jevServer?.listen(jevPort, "127.0.0.1", resolve) })
 }

@@ -18,7 +18,7 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
 }
 function jevReply(questions: Questions) {
   const answers = Object.fromEntries(Object.entries(questions).map(([name, question]) => {
-    const choice = name === "candidate" ? "worker|admission-worker/worker" : name === "role" ? "worker" : name === "lane" ? "direct" : undefined
+    const choice = name === "candidate" ? "worker|admission-worker/worker" : name === "role" ? "worker" : name === "topology" ? "direct" : undefined
     if (!choice || !Object.hasOwn(question.criteria, choice)) throw new Error("Unsupported fixture Jev question or candidate: " + name)
     return [name, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
   }))
@@ -73,10 +73,10 @@ async function poll<T>(read: () => Promise<T>, ready: (value: T) => boolean, sta
   throw new Error("Timed out: " + stage)
 }
 if (process.argv.includes("--self-test")) {
-  const candidate = { criteria: { "worker|admission-worker/worker": "worker" } }, lane = { criteria: { direct: "direct" } }
-  assert.equal(jevReply({ candidate, lane }).answers.candidate?.choice, "worker|admission-worker/worker")
-  assert.equal(jevReply({ role: { criteria: { worker: "worker" } }, lane }).answers.role?.choice, "worker")
-  assert.throws(() => jevReply({ unknown: lane }), /Unsupported/)
+  const candidate = { criteria: { "worker|admission-worker/worker": "worker" } }, topology = { criteria: { direct: "direct" } }
+  assert.equal(jevReply({ candidate, topology }).answers.candidate?.choice, "worker|admission-worker/worker")
+  assert.equal(jevReply({ role: { criteria: { worker: "worker" } }, topology }).answers.role?.choice, "worker")
+  assert.throws(() => jevReply({ unknown: topology }), /Unsupported/)
   assert.throws(() => jevReply({ candidate: { criteria: { "worker|other/model": "other" } } }), /Unsupported/)
   const env = isolatedEnv("/isolated")
   assert(Object.keys(env).every(key => !/TOKEN|SECRET|PASSWORD|API_KEY/.test(key)))

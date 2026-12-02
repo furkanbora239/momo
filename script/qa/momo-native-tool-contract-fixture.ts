@@ -13,7 +13,7 @@ export function contractReply(request: JevRequest) {
     const keys = Object.keys(question.criteria)
     const choice = key === "jobClass" ? "coding" : key === "role" ? keys.includes("advisor") ? "advisor" : "worker" :
       key === "candidate" ? keys.find(value => value === "worker|contract/worker") ?? keys.find(value => value === "advisor|contract/advisor") :
-      key === "lane" ? "direct" : keys.includes("suitable") ? "suitable" : keys[0]
+      key === "topology" ? "direct" : keys.includes("suitable") ? "suitable" : keys[0]
     assert(choice && keys.includes(choice), `No valid fixture answer for ${key}`)
     return [key, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
   }))

@@ -22,9 +22,10 @@ function statePrompt(request: JevRequest): string {
     const serialized = state
     try { state = JSON.parse(serialized) as unknown } catch { return serialized }
   }
-  if (typeof state !== "object" || state === null || !("input" in state)) return ""
-  const input = (state as { input?: { prompt?: unknown } }).input
-  return typeof input?.prompt === "string" ? input.prompt : ""
+  if (typeof state !== "object" || state === null) return ""
+  const row = state as { input?: { prompt?: unknown }; brief?: { prompt?: unknown } }
+  const prompt = row.input?.prompt ?? row.brief?.prompt
+  return typeof prompt === "string" ? prompt : ""
 }
 
 function stateDecision(request: JevRequest): string | undefined {
@@ -46,13 +47,13 @@ function candidateChoice(request: JevRequest, preferredRole?: string): string | 
 }
 
 function jevResponse(request: JevRequest, preferredRole?: string): { answers: Record<string, JevChoice>; usage: { input_tokens: number; output_tokens: number } } {
-  if (request.questions?.role || request.questions?.group) {
+  if (request.questions?.topology || request.questions?.role || request.questions?.group) {
     const prompt = statePrompt(request)
     const role = preferredRole ?? (prompt.includes("DEPARTMENT") || prompt === "MOMO_DEPT_WORK" ? "planner" : "worker")
     const answers = Object.fromEntries(Object.entries(request.questions).map(([name, question]) => {
       const keys = Object.keys(question.criteria ?? {})
       if (keys.length > 255) throw new Error("Too many fixture choices")
-      const selected = name === "role" ? keys.includes(role) ? role : keys[0] : name === "lane" ? ["planner", "executor", "reviewer"].includes(role) ? "department" : "direct" : keys.at(-1)
+      const selected = name === "role" ? keys.includes(role) ? role : keys[0] : name === "topology" ? ["planner", "executor", "reviewer"].includes(role) ? "department" : "direct" : keys.at(-1)
       if (!selected || !keys.includes(selected)) throw new Error(`Unavailable ${name} fixture choice`)
       return [name, { type: "choice" as const, choice: selected, confidence: prompt === "MOMO_SELECTION_WORK" ? 0.2 : 0.99, probabilities: { [selected]: 1 } }]
     }))
@@ -64,7 +65,6 @@ function jevResponse(request: JevRequest, preferredRole?: string): { answers: Re
   if (role === undefined) throw new Error("fixture has no model candidates")
   const candidate = candidateChoice(request, role)
   if (candidate === undefined) throw new Error(`fixture has no ${role} candidate`)
-  const laneChoice = prompt.includes("MOMO_NATIVE_ACCEPTANCE_DEPARTMENT") || prompt.includes("MOMO_NATIVE_ACCEPTANCE_QUESTION_ROOT") || prompt === "MOMO_DEPT_WORK" || prompt === "MOMO_QUESTION_DEPT" ? "department" : "direct"
   const confidence = prompt === "MOMO_SELECTION_WORK" ? 0.2 : 0.99
   const candidateKeys = Object.keys(request.questions?.candidate?.criteria ?? {})
   const candidateProbabilities = confidence < 0.5
@@ -73,22 +73,22 @@ function jevResponse(request: JevRequest, preferredRole?: string): { answers: Re
   return {
     answers: {
       candidate: { type: "choice", choice: candidate, confidence, probabilities: candidateProbabilities },
-      lane: { type: "choice", choice: laneChoice, confidence: 0.99, probabilities: { [laneChoice]: 1 } },
     },
     usage: { input_tokens: 13, output_tokens: 5 },
   }
 }
 
 function assertSelfTest(): void {
-  const request: JevRequest = { state: JSON.stringify({ input: { prompt: "Simple worker task" } }), questions: { candidate: { criteria: { "worker|momo-qa/momo-qa-model": "{}", "explore|momo-qa/momo-qa-model": "{}" } }, lane: { criteria: { direct: "", department: "" } } } }
+  const request: JevRequest = { state: JSON.stringify({ input: { prompt: "Simple worker task" } }), questions: { candidate: { criteria: { "worker|momo-qa/momo-qa-model": "{}", "explore|momo-qa/momo-qa-model": "{}" } } } }
   const result = jevResponse(request)
   if (result.answers.candidate?.choice !== "worker|momo-qa/momo-qa-model") throw new Error("Jev fixture did not select a valid candidate key")
-  if (result.answers.lane?.choice !== "direct" || result.usage.input_tokens !== 13) throw new Error("Jev fixture did not return lane and real usage")
+  if (result.usage.input_tokens !== 13) throw new Error("Jev fixture did not return real usage")
   let rejected = false
   try { jevResponse({ questions: { candidate: { criteria: {} } } }) } catch (error) { rejected = error instanceof Error }
   if (!rejected) throw new Error("Jev fixture must reject an unavailable role rather than inventing a candidate")
-  const staged = jevResponse({ state: JSON.stringify({ input: { prompt: "MOMO_API_FORM_WORK" } }), questions: { role: { criteria: { planner: "lead", worker: "edit" } }, lane: { criteria: { direct: "direct", department: "lead" } } } })
-  if (staged.answers.role?.choice !== "worker" || staged.answers.lane?.choice !== "direct") throw new Error("Staged fixture did not select a valid worker role/lane")
+  const topology = jevResponse({ state: JSON.stringify({ input: { prompt: "MOMO_API_FORM_WORK" } }), questions: { topology: { criteria: { direct: "direct", department: "lead" } } } })
+  const staged = jevResponse({ state: JSON.stringify({ input: { prompt: "MOMO_API_FORM_WORK" } }), questions: { role: { criteria: { planner: "lead", worker: "edit" } } } })
+  if (topology.answers.topology?.choice !== "direct" || staged.answers.role?.choice !== "worker") throw new Error("Staged fixture did not select valid topology and worker role")
   const grouped = jevResponse({ questions: { group: { criteria: { "group-0": "[]", "group-1": "[]" } } } })
   if (grouped.answers.group?.choice !== "group-1") throw new Error("Staged group fixture failed")
   process.stdout.write("momo-native-api-acceptance fixture self-test passed\n")

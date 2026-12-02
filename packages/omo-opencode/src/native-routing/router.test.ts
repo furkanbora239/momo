@@ -4,9 +4,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createJsonlNativeRouterStore } from "./jsonl-store"
 import { createNativeJevAdapter } from "./jev-adapter"
-import { createNativeJevBackend, nativeJevFailureEvidence } from "./jev-adapter"
+import { createNativeJevBackend, NativeJevRequestError, nativeJevFailureEvidence } from "./jev-adapter"
 import { createNativeRouter } from "./router"
 import { createNativeJevAccountant } from "./jev-accountant"
+import { NativeTopologyFailure } from "./topology-failure"
+import { JobClassSelectionError } from "./job-class-selection"
 import { NativeJevAdmissionError, type JevCallResult, type JevClient, type JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type {
   NativeDecisionRecord,
@@ -83,6 +85,69 @@ function deps(options: {
 }
 
 describe("native task routing", () => {
+  test("requested department keeps Jev failure and caller selection in the lead lane", async () => {
+    const store = memoryStore()
+    const router = createNativeRouter(deps({ store, choose: async () => { throw new Error("manager offline") } }))
+    const request = input({ topology: "department", decisionId: "whole-objective", prompt: "Build the application, validate it independently, and address findings." })
+    const pending = await router.route(request)
+    expect(pending.kind).toBe("awaiting_selection")
+    if (pending.kind !== "awaiting_selection") throw new Error("expected caller selection")
+    expect(pending.candidates.map(candidate => candidate.role)).toEqual(["planner", "executor", "reviewer"])
+    const selected = await router.select(pending.decisionId, pending.candidates[1]!.model, "executor", request.parentSessionID)
+    expect(selected).toMatchObject({ kind: "selected", role: "executor", topology: "department" })
+    const saved = (await store.load()).filter((row): row is NativeDecisionRecord => row.type === "decision").at(-1)!
+    expect(saved.request.input.topology).toBe("department")
+  })
+
+  test("automatic department topology survives later manager failures and restart caller selection", async () => {
+    for (const failure of [
+      new NativeTopologyFailure(new Error("model stage failed"), { lane: "department", confidence: 0.96, rationale: "Full objective needs a lead." }),
+      new NativeJevRequestError(new NativeTopologyFailure(new Error("audited model stage failed"), { lane: "department", confidence: 0.96, rationale: "Full objective needs a lead." }), []),
+      new JobClassSelectionError("low_confidence", "class uncertain", [], undefined, { lane: "department", confidence: 0.96, rationale: "Full objective needs a lead." }),
+    ]) {
+      const store = memoryStore()
+      const decisionId = failure instanceof NativeTopologyFailure ? "later-error" : failure instanceof NativeJevRequestError ? "audited-later-error" : "later-uncertain"
+      const request = input({ decisionId, prompt: "Build the application, validate it independently, and improve the result." })
+      const first = await createNativeRouter(deps({ store, choose: async () => { throw failure } })).route(request)
+      expect(first).toMatchObject({ kind: "awaiting_selection", topology: "department" })
+      if (first.kind !== "awaiting_selection") throw new Error("expected caller selection")
+      expect(first.candidates.map(candidate => candidate.role)).toEqual(["planner", "executor", "reviewer"])
+      const restarted = createNativeRouter(deps({ store, choose: async () => { throw new Error("must not replay Jev") } }))
+      const selected = await restarted.select(decisionId, first.candidates[0]!.model, "planner", request.parentSessionID)
+      expect(selected).toMatchObject({ kind: "selected", topology: "department", role: "planner" })
+      const saved = (await store.load()).filter((row): row is NativeDecisionRecord => row.type === "decision").at(-1)!
+      expect(saved.topologyDecision?.lane).toBe("department")
+    }
+  })
+
+  test("revision stays in its recorded department without widening root role authority", async () => {
+    const store = memoryStore()
+    const selectedModel = model("lead")
+    const original = createNativeRouter(deps({ store, models: [selectedModel], choose: async () => answer("executor", selectedModel) }))
+    const source = await original.route(input({ decisionId: "lead-source", topology: "department" }))
+    expect(source).toMatchObject({ kind: "selected", role: "executor" })
+    await original.recordDispatch("lead-source", { taskId: "department-task", sessionId: "department-session", role: "executor", model: selectedModel }, "parent-1")
+    const revision = input({ decisionId: "revision", topology: "department", sourceDecisionID: "lead-source", revisionOfTaskID: "department-task" })
+    const restarted = createNativeRouter(deps({ store, models: [selectedModel], choose: async request => {
+      expect(request.candidates.map(candidate => candidate.role)).toEqual(["executor"])
+      return answer("executor", selectedModel)
+    } }))
+    expect(await restarted.route(revision)).toMatchObject({ kind: "selected", role: "executor", topology: "department" })
+    expect(await restarted.route({ ...revision, decisionId: "wrong-owner", parentSessionID: "other" })).toMatchObject({ kind: "unavailable" })
+    expect(await restarted.route({ ...revision, decisionId: "wrong-source-task", revisionOfTaskID: "other" })).toMatchObject({ kind: "unavailable" })
+    expect(await restarted.route({ ...revision, decisionId: "privileged-bypass", requiredRole: "executor" })).toMatchObject({ kind: "unavailable" })
+  })
+
+  test("an emptied requested department pool returns unavailable instead of empty caller choices", async () => {
+    const selectedModel = model("lead")
+    let allowed = true
+    const router = createNativeRouter(deps({ models: [selectedModel], allowed: () => allowed, choose: async () => {
+      allowed = false
+      return answer("executor", selectedModel)
+    } }))
+    const result = await router.route(input({ decisionId: "vanished-leads", topology: "department" }))
+    expect(result).toMatchObject({ kind: "unavailable", decisionId: "vanished-leads" })
+  })
   test("consultation fallback and selection exclude caller and previous advisor across router restart", async () => {
     const [caller, previous, next, denied] = ["caller", "previous", "next", "denied"].map(id => model(id))
     const configured = [caller!, previous!, next!, denied!]
@@ -578,7 +643,7 @@ describe("native task routing", () => {
     let denied = true
     let guardCalls = 0
     let httpCalls = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => { httpCalls += 1; return { status: 200, body: { answers: { candidate: { type: "choice", choice: "worker|connected-provider/free", confidence: 1, probabilities: { "worker|connected-provider/free": 1 } }, lane: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 1, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => { httpCalls += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } }, candidate: { type: "choice", choice: "worker|connected-provider/free", confidence: 1, probabilities: { "worker|connected-provider/free": 1 } } }, usage: { input_tokens: 1, output_tokens: 5 } } } } })
     const router = createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } })
     for (let index = 0; index < 3; index += 1) {
       const result = await router.route(input({ decisionId: `unsent-${index}` }))
@@ -593,14 +658,14 @@ describe("native task routing", () => {
     denied = false
     const recovered = await createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } }).route(input({ decisionId: "after-reenable" }))
     expect(recovered.kind).toBe("selected")
-    expect(httpCalls).toBe(1)
+    expect(httpCalls).toBe(2)
   })
 
   test("later-stage admission rejection preserves both partial input billing and prior breaker state", async () => {
     const store = memoryStore([{ version: 1, type: "breaker", consecutiveFailures: 2, openUntil: 0 }])
     let guards = 0
     let http = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { role: { type: "choice", choice: "worker", confidence: 1, probabilities: { worker: 1 } }, lane: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
     const models = Array.from({ length: 53 }, (_, index) => model(`model-${index}`))
     const result = await createNativeRouter({ ...deps({ store, models }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } }).route(input({ decisionId: "partial-guard" }))
     expect(result.kind === "awaiting_selection" ? result.reason : "").toContain("integration became inactive")
@@ -686,9 +751,8 @@ describe("native task routing", () => {
         const choice = Object.keys(candidates).find((key) => key.startsWith("worker|"))!
         return {
           model: "jev-test",
-          answers: {
+          answers: questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : {
             candidate: { type: "choice", choice, confidence: 0.96, probabilities: { [choice]: 1 } },
-            lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
           },
           usage: { inputTokens: 100, outputTokens: 20 },
           latencyMs: 4,
@@ -703,8 +767,8 @@ describe("native task routing", () => {
     expect(result.kind).toBe("selected")
     expect(JSON.parse(capturedState).input).toEqual({ ...input(), decisionId: "decision-1" })
     expect(capturedQuestions.candidate?.type).toBe("choice")
-    expect(capturedQuestions.candidate?.type === "choice" ? Object.keys(capturedQuestions.candidate.criteria) : []).toHaveLength(8)
-    expect(capturedQuestions.lane?.type).toBe("choice")
+    expect(capturedQuestions.candidate?.type === "choice" ? Object.keys(capturedQuestions.candidate.criteria) : []).toHaveLength(5)
+    expect(capturedQuestions.topology).toBeUndefined()
   })
 
   test("binds Jev HTTP to each request root session and records sanitized exact transport evidence", async () => {

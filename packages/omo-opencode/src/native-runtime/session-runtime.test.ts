@@ -199,6 +199,18 @@ describe("native V2 session runtime", () => {
     expect((args.metadata as Record<string, unknown>).momoNativeTask).toMatchObject({ taskID: h.task.id, rootSessionID: "ses_root", role: "worker" })
   })
 
+  it("anchors a root objective to the latest genuine user turn, ignoring synthetic wakes", async () => {
+    const h = harness()
+    h.setContext([
+      { id: "first", type: "user", time: { created: 1 }, text: "Earlier task" },
+      { id: "wake", type: "synthetic", time: { created: 2 }, text: "Child finished", metadata: { momoNativeDelivery: { taskID: h.task.id } } },
+      { id: "current", type: "user", time: { created: 3 }, text: "Build the full study" },
+      { id: "question", type: "synthetic", time: { created: 4 }, text: "Answer this child" },
+    ])
+    expect(await h.runtime.currentUserTurn("ses_root")).toEqual({ id: "current", text: "Build the full study" })
+    expect(await h.runtime.currentUserTurn("ses_child")).toBeUndefined()
+  })
+
   it("admits deterministic root results for steering and launches task prompts without waiting for generation", async () => {
     const h = harness()
     await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })
@@ -215,6 +227,50 @@ describe("native V2 session runtime", () => {
     release?.()
   })
 
+  it("uses the delivered native child result without waking the root a second time", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "delivered" })
+    expect(h.calls.filter((call) => ["synthetic", "inbox.update"].includes(call.name))).toHaveLength(0)
+  })
+
+  it("keeps root notification when a native result belongs to another child", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "other-host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: "ses_other", state: "completed" }, text: '<background-result kind="subagent" sessionID="ses_other" state="completed" description="momo task other">\ndone\n</background-result>' }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
+  it("keeps root notification for a synthetic lookalike without host child ownership", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "lookalike", type: "synthetic", time: { created: 2 }, metadata: { source: "other", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
+  it("keeps root notification for a host marker with stale body or an earlier attempt", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "current result"
+    const marker = (body: string) => ({ id: "host-result", type: "synthetic" as const, time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\n${body}\n</background-result>` })
+    h.setContext([marker("old result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+
+    h.inbox.clear()
+    h.calls.length = 0
+    h.task.attempts = 2
+    h.setContext([marker("current result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
   it("retries a queued root result with one steer operation and preserves its identity", async () => {
     let admissions = 0
     const h = harness(async () => { admissions += 1 })
@@ -228,6 +284,17 @@ describe("native V2 session runtime", () => {
     ])
     expect(admissions).toBe(1)
     expect(h.inbox.get(messageID)?.delivery).toBe("steer")
+  })
+
+  it("does not steer an already admitted root result again", async () => {
+    let admissions = 0
+    const h = harness(async () => { admissions += 1 })
+    const messageID = deliveryMessageID(h.task.id)
+    h.inbox.set(messageID, { id: messageID, sessionID: "ses_root", delivery: "steer" })
+
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter(call => ["inbox.update", "synthetic"].includes(call.name))).toHaveLength(0)
+    expect(admissions).toBe(0)
   })
 
   it("does not wake again after a consumed steer loses its response", async () => {
@@ -286,6 +353,15 @@ describe("native V2 session runtime", () => {
     expect(h.calls.filter((call) => call.name === "inbox.cancel")).toHaveLength(1)
     expect(h.calls.at(-1)?.input).toMatchObject({ delivery: "steer", resume: true })
     expect(await h.runtime.inspectDelivery!({ parentSessionID: "ses_root", messageID: h.runtime.childrenWakeMessageID!("department", "same-children") })).toBe("admitted")
+  })
+
+  it("does not wake a department twice when its aggregate child notice is admitted", async () => {
+    const h = harness()
+    const messageID = h.runtime.childrenWakeMessageID!("department", "same-children")
+    h.inbox.set(messageID, { id: messageID, sessionID: "ses_root", delivery: "steer" })
+
+    expect(await h.runtime.continueParent({ sessionID: "ses_root", taskID: "department", message: "children ready", wakeID: "same-children", childTaskIDs: [h.task.id] })).toEqual({ status: "admitted" })
+    expect(h.calls.filter(call => ["inbox.cancel", "synthetic"].includes(call.name))).toHaveLength(0)
   })
 
   it("retracts a resolved question notification and ignores a late forwarded answer", async () => {

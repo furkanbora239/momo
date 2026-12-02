@@ -4,6 +4,7 @@ const { afterEach, describe, expect, it, mock, spyOn } = require("bun:test")
 
 import { __resetTimingConfig, __setTimingConfig } from "./timing"
 import * as connectedProvidersCache from "../../shared/connected-providers-cache"
+import * as modelPool from "../../shared/model-pool"
 import { releaseAllPromptAsyncReservationsForTesting } from "../../shared/prompt-async-gate"
 import type { NativeSkillEntry } from "../skill/native-skills"
 
@@ -46,6 +47,7 @@ describe("createDelegateTask native skill prompt filtering", () => {
       MAX_POLL_TIME_MS: 50,
       SESSION_CONTINUATION_STABILITY_MS: 50,
     })
+    spyOn(modelPool, "readModelPool").mockReturnValue({ version: 1, allowed: [], updatedAt: new Date().toISOString() })
     spyOn(connectedProvidersCache, "readConnectedProvidersCache").mockReturnValue(["openai"])
     spyOn(connectedProvidersCache, "readProviderModelsCache").mockReturnValue({
       models: { openai: ["gpt-5.6-luna-fast"] },

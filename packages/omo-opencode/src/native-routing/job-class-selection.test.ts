@@ -24,7 +24,7 @@ function fixture(options: { jobClass?: string; role?: string; target?: string; i
     const answers = Object.fromEntries(Object.entries(questions).map(([name, question]) => {
       if (question.type !== "choice") throw new Error("expected choice")
       expect(Object.keys(question.criteria).length).toBeLessThanOrEqual(255)
-      let choice = name === "modelAdequacy" ? options.adequacy ?? "adequate" : name === "jobClass" ? options.jobClass ?? "research" : name === "role" ? options.role ?? "research" : name === "lane" ? options.role === "planner" ? "department" : "direct" : `${options.role ?? "research"}|PRIVATE_PROVIDER/${options.target ?? "PRIVATE_MODEL"}`
+      let choice = name === "modelAdequacy" ? options.adequacy ?? "adequate" : name === "jobClass" ? options.jobClass ?? "research" : name === "role" ? options.role ?? "research" : name === "topology" ? options.role === "planner" ? "department" : "direct" : `${options.role ?? "research"}|PRIVATE_PROVIDER/${options.target ?? "PRIVATE_MODEL"}`
       if (name === "group") choice = Object.entries(question.criteria).find(([, value]) => value.includes(`"id":"${options.target}"`))?.[0] ?? ""
       if (name === "modelAdequacy") adequacyCalls++
       if (name === "candidate" && !options.target && !Object.hasOwn(question.criteria, choice)) choice = Object.keys(question.criteria)[0]!
@@ -38,6 +38,58 @@ function fixture(options: { jobClass?: string; role?: string; target?: string; i
 const options: JobClassSelectionOptions = { definitions, readClassMembership: () => [tag("research"), tag("coding")] }
 
 describe("job class before runtime role and model", () => {
+  test("a project objective chooses department ownership before class, role, and model", async () => {
+    const { client, calls } = fixture({ role: "planner", jobClass: "coding" })
+    const original = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    const full = { ...original, input: { ...original.input, prompt: "Build a small application from a product brief, integrate the pieces, review the behavior independently, and improve defects found in review." } }
+    const answer = await selectJobClassModel(client, full, options)
+    expect(answer.lane).toBe("department")
+    expect(answer.role).toBe("planner")
+    expect(Object.keys(calls[0]!.questions)).toEqual(["topology"])
+    expect(Object.keys(calls[1]!.questions)).toEqual(["jobClass"])
+    expect(Object.keys(calls[2]!.questions)).toEqual(["role"])
+    expect(Object.keys(calls[3]!.questions)).toEqual(["candidate"])
+    expect(Object.keys(calls[2]!.questions.role!.type === "choice" ? calls[2]!.questions.role!.criteria : {})).toEqual(["planner"])
+  })
+
+  test("an explicit department request restricts candidates without a topology call", async () => {
+    const { client, calls } = fixture({ role: "planner", jobClass: "coding" })
+    const original = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    const full = { ...original, input: { ...original.input, topology: "department" as const } }
+    const answer = await selectJobClassModel(client, full, options)
+    expect(answer.role).toBe("planner")
+    expect(calls).toHaveLength(3)
+    expect(Object.keys(calls[1]!.questions.role!.type === "choice" ? calls[1]!.questions.role!.criteria : {})).toEqual(["planner"])
+  })
+
+  test("a later low-confidence class retains the automatic department decision", async () => {
+    const { client, calls } = fixture({ role: "planner", low: "jobClass" })
+    const full = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    try {
+      await selectJobClassModel(client, full, options)
+      throw new Error("expected class uncertainty")
+    } catch (error) {
+      expect(error).toBeInstanceOf(JobClassSelectionError)
+      if (!(error instanceof JobClassSelectionError)) throw error
+      expect(error.reason).toBe("low_confidence")
+      expect(error.topologyDecision?.lane).toBe("department")
+      expect(calls.map(call => Object.keys(call.questions)[0])).toEqual(["topology", "jobClass"])
+    }
+  })
+
+  test("a later transport failure retains the automatic department decision", async () => {
+    const { client } = fixture({ role: "planner", reject: 2 })
+    const full = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    try {
+      await selectJobClassModel(client, full, options)
+      throw new Error("expected transport failure")
+    } catch (error) {
+      expect(error).toBeInstanceOf(JobClassSelectionError)
+      if (!(error instanceof JobClassSelectionError)) throw error
+      expect(error.topologyDecision?.lane).toBe("department")
+      expect(error.stages).toHaveLength(2)
+    }
+  })
   test("class and role requests exclude all candidate identities/facts and model stage intersects both", async () => {
     const { client, calls } = fixture()
     const rows = [candidate("PRIVATE_MODEL", "research"), candidate("PRIVATE_MODEL", "worker"), candidate("OTHER_MODEL", "research")]
