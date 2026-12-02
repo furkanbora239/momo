@@ -121,7 +121,7 @@ try {
   await Bun.sleep(400)
   const simpleContext = await client.session.context({ sessionID: simpleSession.id })
   result.simpleRootCalls = simpleRootCalls
-  result.simpleContext = simpleContext.map(message => ({ id: message.id, type: message.type, metadataKeys: Object.keys(message.metadata ?? {}), hostMetadata: message.type === "synthetic" && message.metadata?.source !== undefined ? { source: message.metadata.source, childID: message.metadata.childID, state: message.metadata.state } : undefined, text: "text" in message && typeof message.text === "string" ? message.text.slice(0, 240) : undefined }))
+  result.simpleContext = simpleContext.map(message => ({ id: message.id, type: message.type, createdAt: message.time.created, metadataKeys: Object.keys(message.metadata ?? {}), hostMetadata: message.type === "synthetic" && message.metadata?.source !== undefined ? { source: message.metadata.source, childID: message.metadata.childID, state: message.metadata.state } : undefined, text: "text" in message && typeof message.text === "string" ? message.text.slice(0, 240) : undefined }))
   assert(simpleContext.some(message => message.type === "synthetic" && message.metadata?.childID === simpleRows[0]?.sessionID && message.metadata?.state === "completed"), "Native child completion did not reach the root")
   assert(simpleRootCalls <= 3, "Duplicate root provider turn after one child completion")
   assert(!simpleContext.some(message => message.type === "synthetic" && message.metadata?.momoNativeDelivery !== undefined), "Redundant momo root delivery accompanied native completion")
@@ -147,4 +147,5 @@ finally {
   server.stop(true)
   await writeFile(join(evidence, "receipt.json"), JSON.stringify(result, null, 2) + "\n")
 }
+if (result.status !== "passed") throw new Error(`Isolated objective QA did not pass; see ${evidence}/receipt.json`)
 console.log(JSON.stringify({ status: result.status, version: result.version, rootGenerations: result.rootGenerations, departmentGenerations: result.departmentGenerations, workerGenerations: result.workerGenerations }))
