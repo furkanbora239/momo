@@ -10,9 +10,13 @@ Start with an outcome, the files or behavior in scope, and a check you can repea
 
 > Make the billing migration reversible. Keep existing clients working. Ask before changing any production behavior. Show the tests that demonstrate safe rollback.
 
-The orchestrator can investigate read-only, delegate edits and tests to a worker, or assign a planner, executor or reviewer to coordinate a larger set of tasks. Independent tasks can run in parallel. Check the evidence in the final response, especially when acceptance depends on a specific test or environment. A finished child task only establishes that its execution finished.
+The orchestrator keeps the whole objective and its acceptance checks visible while it delegates. A small, clear job can go straight to one worker. For a larger objective, it can give a planner, executor or reviewer department ownership across a pilot, evidence review, correction and another attempt. Independent tasks can run in parallel. A finished pilot or child task only means that execution finished; the orchestrator checks the evidence before saying the objective is accepted. The final response should show which checks passed, which remain open, and the next step or blocker.
 
-If routing asks you to pick a candidate, tell the orchestrator which offered option to use for the existing task. A new request would start a separate task and decision.
+If routing asks you to pick a candidate, tell the orchestrator which offered option to use for the existing task. A new request would start a separate task and decision. If the model manager is uncertain, the orchestrator should keep the planned department responsible for the objective while resolving the offered choice; a cheap model choice alone is not evidence that the work was done well.
+
+## Review a pilot and continue the objective
+
+For a study or experiment, describe the outcome you need and the checks that would establish it. A pilot is a way to gather evidence. If its results miss a check, the owning department should inspect what failed, send a specific correction to a worker, and assess the next experiment against the same objective. You can ask the orchestrator to show the current phase, evidence for each check, and what remains open. A stated estimate or possible API budget is a planning option; actual spending still follows your authorization and project limits. If a needed fact, permission or cost decision blocks the next attempt, the orchestrator should explain the tradeoff and ask only for the decision it cannot make from existing context.
 
 ## Answer a question about your project
 
