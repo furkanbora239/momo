@@ -5,6 +5,14 @@ import { createNativeJevBackend, executeAuditedNativeJev, nativeJevFailureAdmiss
 import { JobClassSelectionError, selectJobClassModel, type JobClassSelectionOptions } from "./job-class-selection"
 import type { NativeJev } from "./types"
 
+class NativeJobClassAdmissionError extends NativeJevAdmissionError {
+  override readonly cause: unknown
+  constructor(error: JobClassSelectionError) {
+    super(error.message)
+    this.cause = error
+  }
+}
+
 export function createJobClassJevBackend(deps: NativeJevBackendDeps, options: JobClassSelectionOptions & {
   readonly prepare: () => Promise<unknown>
 }): NativeJev {
@@ -25,7 +33,7 @@ export function createJobClassJevBackend(deps: NativeJevBackendDeps, options: Jo
           if (error instanceof JobClassSelectionError && (["low_confidence", "classification_pending", "class_unavailable", "invalid_input"].includes(error.reason) || nativeJevFailureAdmission(error.cause))) {
             // Valid uncertainty/policy refusals retain paid stage receipts without
             // treating the provider as broken or opening its circuit breaker.
-            throw new NativeJevAdmissionError(error.message)
+            throw new NativeJobClassAdmissionError(error)
           }
           throw error
         }

@@ -3,6 +3,7 @@ import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/d
 import type { JobClassDefinitions, JobClassificationProfile } from "../native-catalog/job-classification-types"
 import { candidateCriteria, JEV_CHOICE_LIMIT, nativeRoleDescriptions, validatedJevChoice } from "./jev-staged-selection"
 import { allowedRoles } from "./role-policy"
+import type { NativeTopologyDecision } from "./topology-failure"
 import type { NativeCandidate, NativeJevAnswer, NativeJevRequest, NativeModelRef } from "./types"
 
 export interface JobClassSelectionOptions {
@@ -20,7 +21,7 @@ export interface JobClassSelectionStage {
 }
 export class JobClassSelectionError extends Error {
   constructor(readonly reason: "classification_pending" | "class_unavailable" | "invalid_input" | "low_confidence" | "selection_failed", message: string,
-    readonly stages: readonly JobClassSelectionStage[], options?: ErrorOptions) {
+    readonly stages: readonly JobClassSelectionStage[], options?: ErrorOptions, readonly topologyDecision?: NativeTopologyDecision) {
     super(message, options)
     this.name = "JobClassSelectionError"
   }
@@ -39,14 +40,15 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
   const stages: JobClassSelectionStage[] = []
   const threshold = options.confidenceThreshold ?? 0.75
   const definitions = options.definitions
-  const fail = (reason: JobClassSelectionError["reason"], message: string): never => { throw new JobClassSelectionError(reason, message, [...stages]) }
+  let topologyDecision: NativeTopologyDecision | undefined
+  const fail = (reason: JobClassSelectionError["reason"], message: string): never => { throw new JobClassSelectionError(reason, message, [...stages], undefined, topologyDecision) }
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1 || definitions.classes.length === 0 || definitions.classes.length > JEV_CHOICE_LIMIT ||
     definitions.classes.some((entry) => !entry.id.trim() || !entry.description.trim()) || new Set(definitions.classes.map((entry) => entry.id)).size !== definitions.classes.length) {
     fail("invalid_input", "Invalid job class definitions or confidence threshold; no Jev request sent")
   }
   // Eligibility was established by the caller; intersect role and current availability defensively.
   const permittedRoles = allowedRoles(request.input)
-  const candidates = [...new Map(request.candidates.filter((candidate) => candidate.facts.available && permittedRoles.includes(candidate.role) && request.allowedRoles.includes(candidate.role) &&
+  let candidates = [...new Map(request.candidates.filter((candidate) => candidate.facts.available && permittedRoles.includes(candidate.role) && request.allowedRoles.includes(candidate.role) &&
     (request.input.requiredRole === undefined || request.input.requiredRole === candidate.role)).map((candidate) => [candidateKey(candidate), candidate])).values()]
   const memberships = new Map<string, JobClassificationProfile["memberships"] | undefined>()
   for (const candidate of candidates) {
@@ -84,6 +86,27 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
     return answer
   }
   try {
+    // Decide ownership for the intact root objective before reducing it to a job
+    // class, role or model. A caller request is a hard topology constraint.
+    let lane: "direct" | "department" = request.input.topology ?? (candidates.every(candidate => departmentRoles.has(candidate.role)) ? "department" : "direct")
+    let laneConfidence = 1
+    if (request.input.topology) topologyDecision = { lane, confidence: 1, rationale: "Caller requested ownership topology for the full objective." }
+    if (request.input.kind === "task" && request.input.parentRole === "orchestrator" && request.input.requiredRole === undefined && request.input.topology === undefined &&
+        candidates.some(candidate => departmentRoles.has(candidate.role)) && candidates.some(candidate => !departmentRoles.has(candidate.role))) {
+      const laneCriteria = { direct: "One bounded task can be completed and checked by a direct worker.", department: "The intact objective needs a lead to coordinate related phases, independent validation, or iterative improvement across worker children." }
+      const topologyResult = await ask({ brief, permittedTopologies: laneCriteria }, { topology: {
+        type: "choice", instructions: "Choose ownership for the complete objective before choosing a role or model. Consider the actual scope and acceptance criteria, not isolated keywords. A substantial project with related phases, independent validation or iterative improvement belongs to a department.", criteria: laneCriteria,
+      } })
+      const chosen = validatedJevChoice(topologyResult, "topology", laneCriteria)
+      lane = chosen.choice as "direct" | "department"
+      laneConfidence = chosen.confidence
+      topologyDecision = { lane, confidence: chosen.confidence, rationale: lane === "department" ? "Jev assigned the intact objective to a department before role and model selection." : "Jev assigned the bounded objective directly before role and model selection." }
+      confidence = Math.min(confidence, chosen.confidence)
+    }
+    if (request.input.kind === "task" && request.input.parentRole === "orchestrator" && request.input.requiredRole === undefined) {
+      candidates = candidates.filter(candidate => lane === "department" ? departmentRoles.has(candidate.role) : !departmentRoles.has(candidate.role))
+      if (candidates.length === 0) fail("class_unavailable", `No eligible ${lane} role/model candidates`)
+    }
     // No spread of request here: knowledge/outcomes/instructions may contain model identities.
     const classCriteria = Object.fromEntries(definitions.classes.map((entry) => [entry.id, entry.description]))
     const classResult = await ask({ brief, classes: definitions.classes }, { jobClass: { type: "choice", instructions: "Choose the job class matching the task, independently of runtime role.", criteria: classCriteria } })
@@ -104,7 +127,7 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
     const selectedRole = select(roleResult, "role", roles)
     const role = selectedRole.choice
     // Execution topology is a runtime permission invariant of the selected role.
-    const lane = departmentRoles.has(role) ? "department" : "direct"
+    if ((departmentRoles.has(role) ? "department" : "direct") !== lane && request.input.parentRole === "orchestrator") fail("selection_failed", "Selected role conflicts with the objective topology")
     let selectedCandidates = classCandidates.filter((candidate) => candidate.role === role)
     let preferenceConfidence = 1
     while (selectedCandidates.length > JEV_CHOICE_LIMIT) {
@@ -145,7 +168,8 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
       }
       confidence = Math.min(confidence, acceptanceConfidence)
       return { jobClass, classificationProvenance: "jev-recommendation", role: candidate.role, model: candidate.model,
-        confidence, probabilities: selected.probabilities, lane, laneConfidence: selectedRole.confidence,
+        confidence, probabilities: selected.probabilities, lane, laneConfidence: Math.min(laneConfidence, selectedRole.confidence),
+        topologyRationale: request.input.topology ? "Caller requested ownership topology for the full objective." : lane === "department" ? "Jev assigned the full objective to a department before role and model selection." : "Jev assigned the bounded objective directly before role and model selection.",
         source: { contract: "job-class-role-model-v1", preferenceConfidence, acceptanceConfidence: confidence, probabilityScope: "selected-class-role-and-group", definitionsVersion: definitions.version,
           classifierVersion: definitions.classifierVersion, stages },
       }
@@ -153,6 +177,6 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
     return fail("low_confidence", "No confirmed adequate model within the bounded selection attempts; caller selection required")
   } catch (error) {
     if (error instanceof JobClassSelectionError) throw error
-    throw new JobClassSelectionError("selection_failed", error instanceof Error ? error.message : String(error), [...stages], { cause: error })
+    throw new JobClassSelectionError("selection_failed", error instanceof Error ? error.message : String(error), [...stages], { cause: error }, topologyDecision)
   }
 }

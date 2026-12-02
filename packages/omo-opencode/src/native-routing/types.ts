@@ -27,8 +27,12 @@ export interface NativeRouteInput {
   readonly rootSessionID: string
   readonly parentSessionID: string
   readonly kind: NativeTaskKind
+  /** Explicit caller topology for a root task; routing still enforces role permissions. */
+  readonly topology?: "direct" | "department"
   /** Trusted internal role constraint, intersected with the caller's routing policy. */
   readonly sourceDecisionID?: string
+  /** Internal revision source task identity, checked against the recorded dispatch. */
+  readonly revisionOfTaskID?: string
   readonly requiredRole?: NativeRole
   readonly excludedAdvisors?: readonly NativeModelRef[]
   readonly requiredContextLength?: number
@@ -114,6 +118,8 @@ export interface NativeRouteSelected {
   readonly decisionId: string
   readonly role: NativeRole
   readonly model: NativeModelRef
+  readonly topology?: "direct" | "department"
+  readonly rationale?: string
 }
 
 export interface NativeRouteAwaitingSelection {
@@ -121,6 +127,8 @@ export interface NativeRouteAwaitingSelection {
   readonly decisionId: string
   readonly reason: string
   readonly candidates: readonly NativeCandidate[]
+  readonly topology?: "direct" | "department"
+  readonly rationale?: string
 }
 
 export interface NativeRouteUnavailable {
@@ -152,6 +160,7 @@ export interface NativeJevAnswer {
   readonly rationale?: string
   readonly lane?: "direct" | "department"
   readonly laneConfidence?: number
+  readonly topologyRationale?: string
   readonly source?: unknown
   readonly usage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly costUsd?: number }
 }
@@ -238,6 +247,7 @@ export interface NativeDecisionRecord {
   readonly status: "awaiting_selection" | "selected" | "completed" | "unavailable"
   readonly choiceCandidates?: readonly NativeCandidate[]
   readonly reason?: string
+  readonly topologyDecision?: { readonly lane: "direct" | "department"; readonly source: "caller" | "jev"; readonly confidence?: number; readonly rationale?: string }
 }
 
 export interface NativeBreakerRecord {

@@ -12,7 +12,11 @@ export function allowedRoles(input: NativeRouteInput): readonly NativeRole[] {
       : input.parentRole === "planner" || input.parentRole === "executor" || input.parentRole === "reviewer"
         ? DEPARTMENT_CHILD_ROLES
         : []
-  return input.requiredRole === undefined ? roles : roles.filter((role) => role === input.requiredRole)
+  const constrained = input.requiredRole === undefined ? roles : roles.filter((role) => role === input.requiredRole)
+  if (input.parentRole !== "orchestrator" || input.kind !== "task" || input.requiredRole !== undefined || input.topology === undefined) return constrained
+  return constrained.filter((role) => input.topology === "department"
+    ? role === "planner" || role === "executor" || role === "reviewer"
+    : role !== "planner" && role !== "executor" && role !== "reviewer")
 }
 
 export function isRole(value: string): value is NativeRole {
@@ -26,6 +30,7 @@ export function validateInput(input: NativeRouteInput): string | undefined {
   if (!input.rootSessionID || !input.parentSessionID) return "root and parent session IDs are required"
   if (!isRole(input.parentRole)) return `unknown parent role: ${input.parentRole}`
   if (input.kind !== "task" && input.kind !== "consultation") return "unknown routing kind"
+  if (input.topology !== undefined && (input.kind !== "task" || input.parentRole !== "orchestrator" || input.requiredRole !== undefined || !["direct", "department"].includes(input.topology))) return "topology can only constrain a root task"
   if (input.kind === "consultation" && input.parentRole === "advisor") return "advisor cannot start a consultation"
   if (input.requiredRole !== undefined && (input.requiredRole !== "catalog-researcher" || input.kind !== "task" || input.parentRole !== "orchestrator")) {
     return "required role is reserved for root-orchestrator catalog research"
