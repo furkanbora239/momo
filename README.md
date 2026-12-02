@@ -8,7 +8,7 @@
 
 momo extends OpenCode v2 with a session-model orchestrator, a Jev routing manager, departments, workers and on-demand readonly consultation. The native runtime uses OpenCode v2 provider, session, permission and TUI APIs. The [original migration handoff](notes/native-v2-handoff-20261012.md) records the initial rollout and acceptance evidence.
 
-Start with the [OpenCode v2 task guide](docs/guide/opencode-v2.md) to delegate a task, get an independent opinion, recover from a provider rejection or switch roles in one chat.
+Start with the [installation guide](docs/guide/installation.md) and [OpenCode v2 task guide](docs/guide/opencode-v2.md) to delegate a task, get an independent opinion, recover from a provider rejection or switch roles in one chat. The [guide index](docs/guide/overview.md) links the current OpenCode documentation; former v1 pages are [archived](docs/archive/opencode-v1/README.md).
 
 ## Execution model
 

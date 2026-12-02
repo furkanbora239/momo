@@ -1,5 +1,7 @@
 # Known Issues
 
+> Most entries below track upstream Oh My OpenAgent or retained v1/Codex behavior. Check each entry's **Affects** field before applying a workaround to momo's native OpenCode v2 path. For current native behavior, see the [task guide](../guide/opencode-v2.md) and [migration status](../../NATIVE_V2_MIGRATION.md).
+
 Tracks bugs that are present in the current release but have been intentionally deferred. Each entry should explain the symptom, the history, any workaround, and the planned resolution.
 
 ## #5911 - Worktree merge status can ignore dirty filesystem changes
