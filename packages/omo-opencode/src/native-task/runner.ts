@@ -81,6 +81,14 @@ export async function runNativeTask(
 
 function buildTaskPrompt(task: NativeTask): string {
   const sections = [task.prompt]
+  if (task.objectiveContext !== undefined && task.kind === "task") {
+    const objective = task.objectiveContext
+    sections.push(`Root objective capsule:\n${objective.text.slice(0, 1200)}`)
+    if (objective.constraints.length) sections.push(`Inherited constraints:\n${objective.constraints.slice(0, 8).map((item) => item.slice(0, 500)).join("\n")}`)
+    if (objective.options.length) sections.push(`Available options (not requirements):\n${objective.options.slice(0, 8).map((item) => item.slice(0, 500)).join("\n")}`)
+    const relevant = task.criterionIDs === undefined ? objective.criteria : objective.criteria.filter((criterion) => task.criterionIDs?.includes(criterion.id))
+    if (relevant.length) sections.push(`Relevant criteria:\n${relevant.map((criterion) => `${criterion.id}: ${criterion.text}`).join("\n")}`)
+  }
   if (task.scope !== undefined) sections.push(`Scope:\n${task.scope}`)
   if (task.acceptance !== undefined) sections.push(`Acceptance criteria:\n${task.acceptance}`)
   if (task.kind === "consultation") sections.push("Provide concise advice. Do not execute the requested work.")

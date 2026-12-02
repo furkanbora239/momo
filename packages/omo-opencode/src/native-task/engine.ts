@@ -4,6 +4,8 @@ import type {
   NativeTask,
   NativeTaskEngineOptions,
   NativeTaskKind,
+  NativeObjective,
+  NativeObjectiveContext,
 } from "./types"
 import { signalTaskChildrenDone } from "./events"
 import { markNativeExecutionFailurePending, observeNativeExecutionFailure } from "./failure-observation"
@@ -20,6 +22,13 @@ export type NativeTaskCreateInput = {
   callerSessionID: string
   kind?: NativeTaskKind
   differentFromTaskID?: string
+  objective?: { text: string; criteria?: { id: string; text: string }[]; constraints?: string[]; options?: string[] }
+  topology?: "direct" | "department"
+  revisionOfTaskID?: string
+  revisionKey?: string
+  criterionIDs?: string[]
+  userTurn?: { id: string; text: string }
+  revisionEvidenceTaskID?: string
 }
 
 export type NativeTaskResearchInput = {
@@ -33,6 +42,15 @@ export type NativeTaskResearchInput = {
 }
 
 export type NativeTaskEngine = ReturnType<typeof createNativeTaskEngine>
+
+function objectiveCapsule(objective: NativeObjective): NativeObjectiveContext {
+  return {
+    text: objective.text.slice(0, 1200),
+    criteria: objective.criteria.slice(0, 12).map((item) => ({ id: item.id, text: item.text.slice(0, 300) })),
+    constraints: objective.constraints.slice(0, 8).map((item) => item.slice(0, 500)),
+    options: objective.options.slice(0, 8).map((item) => item.slice(0, 500)),
+  }
+}
 
 export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   const now = options.now ?? Date.now
@@ -54,7 +72,89 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   }
 
   async function create(input: NativeTaskCreateInput): Promise<NativeTask> {
+    if (input.revisionOfTaskID !== undefined || input.revisionEvidenceTaskID !== undefined || input.revisionKey !== undefined) throw new Error("Use revise to create revision work")
+    if (input.kind !== "consultation" && input.userTurn) {
+      return withTaskLock(`turn:${input.callerSessionID}:${input.userTurn.id}`, async () => {
+        const previous = (await options.repository.list()).find((task) => task.parentSessionID === input.callerSessionID && task.userTurnID === input.userTurn?.id && task.id === task.rootTaskID && !task.maintenance)
+        if (previous) {
+          if (previous.prompt === input.prompt) return previous
+          throw new Error(`This user turn already has objective task ${previous.id}. The new assignment was not started; inspect the objective and use judge/revise for follow-up work.`)
+        }
+        return createTask(input)
+      })
+    }
     return createTask(input)
+  }
+
+  async function judge(taskID: string, callerSessionID: string, criterionID: string, verdict: "accepted" | "revision_needed" | "blocked", evidenceTaskID: string | undefined, evidence: string[], deficiencies: string[]): Promise<NativeTask> {
+    return withTaskLock(taskID, async () => {
+      const root = await get(taskID)
+      if (root.id !== root.rootTaskID || root.rootSessionID !== callerSessionID || root.kind !== "task" || !root.objective) throw new Error("Only the root session can judge its canonical objective")
+      if (root.objective.phase === "accepted") throw new Error("Accepted objectives cannot be revised")
+      const criterion = root.objective.criteria.find((item) => item.id === criterionID)
+      if (!criterion) throw new Error("Unknown objective criterion")
+      const source = evidenceTaskID ? await get(evidenceTaskID) : undefined
+      if (verdict === "accepted" && (!source || source.state !== "succeeded")) throw new Error("Acceptance requires a successful evidence task")
+      if (source && (source.rootTaskID !== root.id || source.kind !== "task" || source.maintenance || source.criterionIDs && !source.criterionIDs.includes(criterionID))) throw new Error("Evidence task is outside this criterion's objective lineage")
+      if (verdict === "accepted") {
+        const latest = (await options.repository.list()).filter((task) => task.rootTaskID === root.id && task.revisionKey && task.criterionIDs?.includes(criterionID)).sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))[0]
+        if (latest) {
+          if (latest.state !== "succeeded") throw new Error("Latest revision must succeed before criterion acceptance")
+          let cursor: NativeTask | undefined = source
+          while (cursor && cursor.id !== latest.id && cursor.parentTaskID) cursor = await options.repository.get(cursor.parentTaskID)
+          if (cursor?.id !== latest.id) throw new Error("Evidence must come from the latest revision lineage")
+        }
+      }
+      if (verdict === "accepted" && evidence.length === 0) throw new Error("Acceptance requires explicit evidence")
+      if (verdict !== "accepted" && deficiencies.length === 0) throw new Error("Unaccepted criteria require a deficiency")
+      criterion.verdict = verdict
+      criterion.evidenceTaskID = evidenceTaskID
+      criterion.evidence = evidence
+      criterion.deficiencies = deficiencies
+      root.objective.phase = root.objective.criteria.some((item) => item.verdict === "blocked") ? "blocked" : root.objective.criteria.some((item) => item.verdict === "revision_needed") ? "revision_needed" : "active"
+      return save(root)
+    })
+  }
+
+  async function accept(taskID: string, callerSessionID: string): Promise<NativeTask> {
+    return withTaskLock(taskID, async () => {
+      const root = await get(taskID)
+      if (root.id !== root.rootTaskID || root.rootSessionID !== callerSessionID || !root.objective) throw new Error("Only the root session can accept its objective")
+      if (root.objective.phase === "accepted") return root
+      if (root.objective.criteria.some((item) => item.verdict !== "accepted" || !item.evidence?.length)) throw new Error("Every objective criterion needs an accepted verdict and evidence")
+      if (root.objective.criteria.some((item) => !item.evidenceTaskID)) throw new Error("Each accepted criterion requires a successful evidence task")
+      const evidenceTasks = await Promise.all(root.objective.criteria.map((item) => get(item.evidenceTaskID ?? "")))
+      if (evidenceTasks.some((item) => item.state !== "succeeded" || item.rootTaskID !== root.id)) throw new Error("Objective evidence is no longer successful in this lineage")
+      root.objective.phase = "accepted"
+      return save(root)
+    })
+  }
+
+  async function revise(input: { rootTaskID: string; callerSessionID: string; sourceTaskID: string; revisionKey: string; prompt: string; criterionIDs: string[] }): Promise<NativeTask> {
+    return withTaskLock(input.rootTaskID, async () => reviseLocked(input))
+  }
+
+  async function reviseLocked(input: { rootTaskID: string; callerSessionID: string; sourceTaskID: string; revisionKey: string; prompt: string; criterionIDs: string[] }): Promise<NativeTask> {
+    const root = await get(input.rootTaskID)
+    if (root.id !== root.rootTaskID || root.rootSessionID !== input.callerSessionID || !root.objective) throw new Error("Only the root session can revise its objective")
+    const existing = (await options.repository.list()).find((task) => task.rootTaskID === root.id && task.revisionKey === input.revisionKey)
+    if (existing) {
+      if (existing.revisionEvidenceTaskID !== input.sourceTaskID || existing.prompt !== input.prompt || JSON.stringify(existing.criterionIDs) !== JSON.stringify(input.criterionIDs)) throw new Error("Revision key already belongs to another request")
+      return existing
+    }
+    if (root.objective.phase === "accepted") throw new Error("Accepted objectives cannot be revised")
+    const source = await get(input.sourceTaskID)
+    if (source.rootTaskID !== root.id || source.kind !== "task" || !isTerminal(source.state) || source.maintenance) throw new Error("Revision source must be a completed task in this objective")
+    if (!input.criterionIDs.length || input.criterionIDs.some((id) => !root.objective?.criteria.some((item) => item.id === id && item.verdict === "revision_needed"))) throw new Error("Revision requires criteria marked revision_needed")
+    const prior = (await options.repository.list()).filter((task) => task.rootTaskID === root.id && task.revisionKey !== undefined)
+    if (input.criterionIDs.some((id) => prior.filter((task) => task.criterionIDs?.includes(id)).length >= 3)) throw new Error("Revision limit reached for an objective criterion; report the remaining deficiency or blocker")
+    const owner = source.role === "planner" || source.role === "executor" || source.role === "reviewer" ? source : source.parentTaskID ? await get(source.parentTaskID) : source
+    if (owner.role === "worker" || owner.role === "explore" || owner.role === "librarian" || owner.role === "research") {
+      return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, criterionIDs: input.criterionIDs, topology: "direct" })
+    }
+    if (owner.role !== "planner" && owner.role !== "executor" && owner.role !== "reviewer") throw new Error("No responsible role owns this revision")
+    if (!owner.decisionId) throw new Error("Responsible department has no durable routing decision")
+    return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionOfTaskID: owner.id, revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, criterionIDs: input.criterionIDs, topology: "department" }, undefined, owner.decisionId)
   }
 
   async function createResearch(input: NativeTaskResearchInput): Promise<NativeTask> {
@@ -70,7 +170,10 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     const kind = input.kind ?? "task"
     const caller = await options.runtime.resolveCaller(input.callerSessionID)
     const parent = (await options.repository.list()).find((task) => task.sessionID === input.callerSessionID && (task.state === "running" || task.state === "waiting_children" || task.state === "waiting_question"))
+    const revisionSource = input.revisionOfTaskID || input.revisionEvidenceTaskID ? await get(input.revisionOfTaskID ?? input.revisionEvidenceTaskID ?? "") : undefined
+    const objectiveRoot = revisionSource ? await get(revisionSource.rootTaskID) : parent ? await get(parent.rootTaskID) : undefined
     const parentRole = caller.role
+    if (caller.rootSessionID !== input.callerSessionID && parent === undefined) throw new Error("Inactive managed session cannot create a detached root task")
     if (parent !== undefined && (parent.role !== caller.role || parent.rootSessionID !== caller.rootSessionID)) {
       throw new Error("OpenCode session role or lineage does not match persisted task state")
     }
@@ -96,10 +199,18 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       }
     }
     const timestamp = now()
+    const objective: NativeObjective | undefined = kind === "task" && !parent && !revisionSource && !executor ? { text: input.userTurn?.text ?? input.objective?.text ?? input.prompt, criteria: [...(input.userTurn ? [{ id: "original_goal", text: input.userTurn.text }] : []), ...(input.objective?.criteria?.length ? input.objective.criteria : input.userTurn ? [] : [{ id: "completion", text: input.acceptance ?? input.prompt }])].map((item) => ({ ...item, verdict: "pending" as const })), constraints: input.objective?.constraints ?? [], options: input.objective?.options ?? [], phase: "active" } : undefined
+    if (objective && new Set(objective.criteria.map((item) => item.id)).size !== objective.criteria.length) throw new Error("Objective criterion IDs must be unique")
     const task: NativeTask = {
       id,
-      rootTaskID: parent?.rootTaskID ?? id,
-      ...(parent !== undefined ? { parentTaskID: parent.id } : {}),
+      rootTaskID: revisionSource?.rootTaskID ?? parent?.rootTaskID ?? id,
+      ...(parent !== undefined || revisionSource !== undefined ? { parentTaskID: parent?.id ?? revisionSource?.id } : {}),
+      ...(objective ? { objective, objectiveContext: objectiveCapsule(objective) } : objectiveRoot?.objective ? { objectiveContext: objectiveCapsule(objectiveRoot.objective) } : {}),
+      ...(input.topology !== undefined ? { topology: input.topology } : {}),
+      ...(input.revisionOfTaskID ? { revisionOfTaskID: input.revisionOfTaskID } : {}),
+      ...(input.revisionKey ? { revisionKey: input.revisionKey, criterionIDs: input.criterionIDs } : {}),
+      ...(input.revisionEvidenceTaskID ? { revisionEvidenceTaskID: input.revisionEvidenceTaskID } : {}),
+      ...(input.userTurn ? { userTurnID: input.userTurn.id, objectiveSource: "user_turn" as const } : objective ? { objectiveSource: "assignment" as const } : {}),
       rootSessionID: caller.rootSessionID,
       parentSessionID: input.callerSessionID,
       kind,
@@ -131,7 +242,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       applyRoute(task, routed)
       await save(task)
     })
-    await linkToParent(task)
+    if (!revisionSource) await linkToParent(task)
     if (task.state === "queued") await pump()
     if (task.delivery?.status === "pending") await controls.deliver(task.id)
     return get(task.id)
@@ -455,6 +566,6 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     failMissingSession,
     linkToParent,
   })
-  return { create, createResearch, ...controls, ...lifecycle }
+  return { create, createResearch, judge, accept, revise, ...controls, ...lifecycle }
 }
 

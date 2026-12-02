@@ -33,7 +33,7 @@ import { getAdvisorPool as getAdvisorPoolConfig } from "./advisor-pool-config"
 import { discoverNativeV2Client } from "./v2-service-client"
 import type { SessionInfo } from "@opencode/client"
 import { loadNativeRuntimeConfig } from "./native-config"
-import { compactTask, candidatePage, listTasksForCaller, resultPage, taskDetail, taskForCaller } from "./task-tool-output"
+import { compactTask, candidatePage, listTasksForCaller, objectivePage, resultPage, taskDetail, taskForCaller } from "./task-tool-output"
 
 const roleByAgentID = new Map<string, NativeTaskRole>([
   ["momo-orchestrator", "orchestrator"], ["momo-planner", "planner"], ["momo-executor", "executor"],
@@ -237,7 +237,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     editor.add({
       name: "momo_task",
       options: { pinned: false },
-      description: "Manage native tasks. First use action: help for current operations, or capabilities for role and advisor availability. JSON STRING results: parse once. Use view: brief for monitoring; follow nextActions and nextOffset. Use answer to respond to a child question on its existing task.",
+      description: "Manage native tasks and the original user objective. First use help for operations. Create preserves the genuine user turn before routing; judge evidence, revise deficiencies, then accept criteria. JSON STRING results: parse once. Use view: brief and await durable notifications after a bounded wait; follow nextActions and nextOffset.",
       input: taskDiscoveryInput,
       execute: async (rawInput, tool) => {
         const role = activeOwnedIDs.has(tool.agent) ? ownedAgentID(tool.agent) : undefined
@@ -250,11 +250,15 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
         }
         if (input.action === "list") return response(await listTasksForCaller(repository, tool.sessionID, "task", input))
         if (input.action === "create") {
-          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, callerSessionID: tool.sessionID, kind: "task" })
+          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: await sessionRuntime.currentUserTurn(tool.sessionID), callerSessionID: tool.sessionID, kind: "task" })
           return response(taskToolView(input.waitMs === undefined ? created : await nativeEngine.wait(created.id, tool.sessionID, input.waitMs), input.view, tool.sessionID))
         }
         const task = await taskForCaller(repository, input.taskID, tool.sessionID, "task")
+        if (input.action === "judge") return response(taskToolView(await nativeEngine.judge(task.id, tool.sessionID, input.criterionID, input.verdict, input.evidenceTaskID, input.evidence, input.deficiencies), input.view, tool.sessionID))
+        if (input.action === "revise") return response(taskToolView(await nativeEngine.revise({ rootTaskID: task.id, callerSessionID: tool.sessionID, sourceTaskID: input.sourceTaskID, revisionKey: input.revisionKey, criterionIDs: input.criterionIDs, prompt: input.prompt }), input.view, tool.sessionID))
+        if (input.action === "accept") return response(taskToolView(await nativeEngine.accept(task.id, tool.sessionID), input.view, tool.sessionID))
         if (input.action === "candidates") return response(candidatePage(task, input))
+        if (input.action === "objective") return response(objectivePage(task, input))
         if (input.action === "result") return response(resultPage(task, input))
         if (input.action === "detail") return response(taskDetail(task))
         if (input.action === "status") return response(taskToolView(await nativeEngine.status(task.id, tool.sessionID), input.view, tool.sessionID))

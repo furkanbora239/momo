@@ -4,6 +4,8 @@ import type { NativeModelRef, NativeRouteResult, NativeTask, NativeTaskEngineOpt
 export function applyRoute(task: NativeTask, result: NativeRouteResult): void {
   task.routeStatus = "routed"
   if (result.kind === "awaiting_selection") {
+    task.topology = result.topology ?? task.topology
+    task.topologyRationale = result.rationale
     task.state = "awaiting_selection"
     task.decisionId = result.decisionId
     task.candidates = result.candidates
@@ -33,6 +35,8 @@ export function applyRoute(task: NativeTask, result: NativeRouteResult): void {
     return
   }
   task.state = "queued"
+  task.topology = result.topology ?? task.topology
+  task.topologyRationale = result.rationale
   task.role = result.role
   task.model = result.model
   task.decisionId = result.decisionId
@@ -40,12 +44,15 @@ export function applyRoute(task: NativeTask, result: NativeRouteResult): void {
 
 export function routeInput(task: NativeTask) {
   return {
+    ...(task.topology !== undefined ? { topology: task.topology } : {}),
     ...(task.decisionId !== undefined ? { decisionId: task.decisionId } : {}),
-    prompt: task.prompt,
+    prompt: task.objective && task.objectiveSource === "user_turn" ? `User objective:\n${task.objective.text}\n\nCurrent assignment:\n${task.prompt}` : task.prompt,
     ...(task.scope !== undefined ? { scope: task.scope } : {}),
     ...(task.acceptance !== undefined ? { acceptance: task.acceptance } : {}),
     parentRole: task.parentRole,
     ...(task.requiredRole !== undefined ? { requiredRole: task.requiredRole } : {}),
+    ...(task.revisionOfTaskID !== undefined ? { revisionOfTaskID: task.revisionOfTaskID } : {}),
+    ...(task.sourceDecisionID !== undefined ? { sourceDecisionID: task.sourceDecisionID } : {}),
     rootSessionID: task.rootSessionID,
     parentSessionID: task.parentSessionID,
     kind: task.kind,
