@@ -1,12 +1,12 @@
 # src/ - Plugin Source
 
-> **Active-path boundary (native v2):** The production OpenCode entry is [`index.ts`](index.ts). It owns native agent installation, role permissions, native MCP policy, native task/consult tools, catalog/routing, search fallback, and the v2 TUI. The detailed inventories below describe retained v1 modules and are maintenance guidance only; they are not evidence that those modules are registered by the active entry. Read [`PROJECT_STATE.md`](../../../../PROJECT_STATE.md), [`NATIVE_V2_MIGRATION.md`](../../../../NATIVE_V2_MIGRATION.md), and the native handoff before changing migration-sensitive code.
+> **Active-path boundary (native v2):** The production OpenCode entry is [`index.ts`](index.ts). It owns native agent installation, role permissions, native MCP policy, native task/consult tools, catalog/routing, search fallback, and the v2 TUI. The detailed inventories below describe retained v1 modules and are maintenance guidance only; they are not evidence that those modules are registered by the active entry. Read [`PROJECT_STATE.md`](../../../PROJECT_STATE.md) and [`NATIVE_V2_MIGRATION.md`](../../../NATIVE_V2_MIGRATION.md) before changing migration-sensitive code. The October handoff is historical.
 
 **Generated:** 2026-08-07 / 51ab1e5b6
 
 ## STOP. THIS IS THE OPENCODE PLUGIN. QA IS MANDATORY. EVERY SINGLE TIME YOU CHANGE ANYTHING HERE.
 
-> **EVERYTHING UNDER THIS `src/` IS WIRED DIRECTLY INTO OPENCODE. IF YOU EDIT A HOOK, A TOOL, AN AGENT, A FEATURE, A CONFIG SCHEMA, AN MCP, A CLI COMMAND, A PLUGIN HANDLER, OR ANYTHING ELSE IN HERE, YOU MUST QA IT AGAINST REAL OPENCODE. ALWAYS. EVERY SINGLE TIME. NO EXCEPTIONS.**
+> **The active native v2 paths under `src/` reach OpenCode.** For changes to those paths, use isolated real OpenCode QA and record evidence. Retained v1 modules may have separate consumers; inspect the active import path and test the affected adapter.
 
 **"It typechecks" is NOT QA. "`bun test` is green" is NOT QA.** YOU MUST DRIVE REAL OPENCODE AND RECORD THE EVIDENCE TO DISK. NO EVIDENCE == NO QA == NO COMMIT == NO PUSH.
 
@@ -17,13 +17,13 @@
 3. **PROVE THE HOOK / EVENT FIRED.** Changed a lifecycle hook? Prove the matching event hit the wire (`scripts/sse-hook-probe.sh --event <name>`). Changed a tool? Drive it via `opencode run --format json` and assert on the structured events.
 4. **USE tmux** for TUI smoke (`scripts/tui-smoke.sh`) and interactive driving; assert REAL behavior via `opencode run` or the server API + SSE, not the TUI pane.
 
-**RECORD THE EVIDENCE UNDER `.omo/evidence/<YYYYMMDD>-<short-slug>/`** (one organized subfolder per change): WHY THERE IS NO REGRESSION (before/after + isolation proof + exact commands and output) and PROOF THAT EVERY INTENDED CHANGE LANDED (new behavior observed on real opencode). See the root [`AGENTS.md`](../../../AGENTS.md) "STOP. QA IS MANDATORY" section for the full mandate, which also covers the Codex side.
+**RECORD THE EVIDENCE UNDER `.omo/evidence/<YYYYMMDD>-<short-slug>/`** (one organized subfolder per change): show isolation, commands and observed behavior. See the root [`AGENTS.md`](../../../AGENTS.md) for current verification rules.
 
 **ALWAYS. EVERY TIME. NO EXCEPTIONS.**
 
 ## OVERVIEW
 
-Entry `index.ts` orchestrates a staged initialization across the directories below. Cross-cutting adapter helpers live in `shared/`; barrel `index.ts` files establish module boundaries. Several former implementation directories now act partly as OpenCode-facing shims over extracted Core packages.
+Entry `index.ts` registers the native v2 runtime. The older staged composition described below is retained for historical adapter maintenance. Cross-cutting helpers live in `shared/`; barrel `index.ts` files establish module boundaries.
 
 ## KEY FILES
 
@@ -38,7 +38,9 @@ Entry `index.ts` orchestrates a staged initialization across the directories bel
 | `create-hooks.ts` | Retained v1 hook composition; native v2 does not call it |
 | `create-runtime-tmux-config.ts` | `isTmuxIntegrationEnabled()` + `createRuntimeTmuxConfig()` |
 
-## INITIALIZATION (7 STEPS)
+## RETIRED V1 INITIALIZATION (7 STEPS)
+
+This `serverPlugin` sequence is not called by the active native v2 entry.
 
 ```
 serverPlugin(input, options)
@@ -52,7 +54,7 @@ serverPlugin(input, options)
   7. createManagers/Tools/Hooks/PluginInterface
 ```
 
-## CONFIG LOADING (Phase pipeline)
+## RETAINED V1 CONFIG LOADING (Phase pipeline)
 
 ```
 loadPluginConfig(directory, ctx)
@@ -68,7 +70,7 @@ loadPluginConfig(directory, ctx)
   5. Legacy configuration is migrated once at startup into the unified OMO chain
 ```
 
-## HOOK COMPOSITION (5-tier)
+## RETIRED V1 HOOK COMPOSITION (5-tier)
 
 Counts verified from each composer's return object. Numbers in brackets show counts when `team_mode.enabled`.
 
@@ -130,6 +132,6 @@ Total: 53 base, 60 with team-mode. Each tier produces an object whose values are
 
 ## NOTES
 
-- `plugin-interface.ts` is the **only** layer that talks to OpenCode's `Plugin` API. Every other file goes through it.
+- `plugin-interface.ts` is a retained v1 interface. The native v2 entry uses the OpenCode `Plugin` API directly.
 - Reach for `shared/` before adding helpers anywhere else; duplicate utilities WILL be flagged in review.
 - Path aliases are forbidden. Use relative imports within a module, barrel imports across modules.
