@@ -1,5 +1,7 @@
 # src/cli/ — CLI: install, run, doctor, mcp (oauth), refresh-model-capabilities, get-local-version, version, boulder, cleanup, ulw-loop
 
+> **Path boundary:** The native v2 CLI path is [`native-run/`](native-run/) and its task/session behavior is documented by the migration docs. `run/`, legacy model-fallback/install helpers, and most commands below are retained adapter/compatibility code; verify imports from the active entry before treating a command as native v2.
+
 **Generated:** 2026-07-03
 
 ## OVERVIEW

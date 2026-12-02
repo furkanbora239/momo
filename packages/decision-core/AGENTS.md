@@ -34,7 +34,7 @@ Harness-neutral primitives for the Jev (TypeSafe System One) decision engine tha
 ## DEPENDENCIES & CONSUMERS
 
 - **Depends on:** nothing (pure TS; transport injected).
-- **Consumed by:** none yet — the omo-opencode plugin wiring is a later PR. This package ships harness-neutral primitives only.
+- **Consumed by:** the native OpenCode routing/catalog runtime under `packages/omo-opencode/src/native-routing/` and `src/native-runtime/`. Keep the package harness-neutral; adapter wiring and credential admission stay outside this package.
 
 ## NOTES
 

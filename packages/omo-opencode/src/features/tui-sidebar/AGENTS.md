@@ -1,5 +1,7 @@
 # src/features/tui-sidebar/ — TUI Sidebar Snapshot + Mirror
 
+> **Retained v1 feature:** This mirror/sidebar implementation is not registered by the native v2 entry. Native v2 TUI controls live under [`src/v2/tui/`](../../v2/tui/) and use scoped native RPC/catalog controls; OpenCode owns native task/agent visibility. Do not revive this sidebar from the native entry.
+
 **Generated:** 2026-08-17
 
 ## OVERVIEW

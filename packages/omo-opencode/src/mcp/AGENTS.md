@@ -1,5 +1,7 @@
 # src/mcp/ — 5 Built-in MCPs
 
+> **Legacy path:** This `createBuiltinMcps()` registry belongs to the retained v1 plugin composition and is not called by the native v2 entry. Native v2 MCP policy and catalog/search registration are owned by `native-mcp/`, `native-runtime/`, `native-catalog/`, and `native-search/`. Keep the tables below accurate for legacy maintenance; do not use them to infer the active native tool surface.
+
 **Generated:** 2026-05-18
 
 ## OVERVIEW

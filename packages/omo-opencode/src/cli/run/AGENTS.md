@@ -1,5 +1,7 @@
 # src/cli/run/ — Non-Interactive Session Launcher
 
+> **Retained compatibility command:** Native v2 CLI work belongs under [`../native-run/`](../native-run/). This legacy `run` launcher is not the native task/role runtime; keep its server-session behavior isolated from native migration changes.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

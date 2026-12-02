@@ -1,5 +1,7 @@
 # docs/ — User-Facing Documentation
 
+> Scope note (native v2): OpenCode's active implementation is the native entry described in [`PROJECT_STATE.md`](../PROJECT_STATE.md) and [`NATIVE_V2_MIGRATION.md`](../NATIVE_V2_MIGRATION.md). Keep user docs explicit about whether a feature is native v2, retained v1 OpenCode code, Codex, or Senpi. The v1 guide material is historical unless it names a current native entry point.
+
 **Generated:** 2026-08-10 / 38d268995
 
 ## OVERVIEW
@@ -59,7 +61,7 @@ docs/
 ## CONVENTIONS
 
 - **User-facing language only in `guide/` and `reference/`.** No `OmO` internal jargon without explanation.
-- **Path links** use the `file://` scheme so OpenCode renders them in TUI. Use absolute paths.
+- **Path links** use repository-relative Markdown links. Do not use `file://` or machine-specific absolute paths in committed docs.
 - **No HTML.** Markdown only. No `<details>` / `<summary>` (causes rendering issues in some terminals).
 - **Code blocks** use language fences. Use `jsonc` for config snippets to preserve comments.
 - **Docs touching `packages/web/` re-trigger the web CI** via [`web-ci.yml`](../.github/workflows/web-ci.yml).

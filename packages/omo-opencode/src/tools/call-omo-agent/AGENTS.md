@@ -1,5 +1,7 @@
 # src/tools/call-omo-agent/ — Direct Agent Invocation Tool
 
+> **Retained v1 tool:** `call_omo_agent` is not part of the native v2 entry. Native v2 roles consult/delegate through `momo_consult` and `momo_task` under `native-runtime/`; this guide applies only to the retained compatibility path.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

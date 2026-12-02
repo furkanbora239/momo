@@ -1,5 +1,7 @@
 # src/tools/ — 12–31 Native Tools Across 13 Tool Directories (+ shared utilities)
 
+> **Legacy path:** These tool factories are retained v1/compatibility tools. Native v2 exposes `momo_task` and `momo_consult` from `native-runtime/`, with role enforcement in `native-runtime/role-policy.ts`; native catalog/search surfaces are separate. The inventory below is useful for maintenance only and is not the native v2 tool list.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

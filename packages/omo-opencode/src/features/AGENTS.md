@@ -1,5 +1,7 @@
 # src/features/ — 24 Feature Modules
 
+> **Active-path boundary:** The native v2 entry does not compose the legacy feature registry described below. Native task lifecycle, routing/catalog, role policy, MCP policy, and search live under `native-task/`, `native-routing/`, `native-catalog/`, `native-runtime/`, `native-mcp/`, and `native-search/`; the feature directories remain retained v1/compatibility modules or adapter support. Update this inventory only when those retained modules change, and do not restore v1 bridges into `src/index.ts`.
+
 **Generated:** 2026-08-07
 
 ## OVERVIEW

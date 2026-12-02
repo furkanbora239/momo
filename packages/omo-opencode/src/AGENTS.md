@@ -1,5 +1,7 @@
 # src/ - Plugin Source
 
+> **Active-path boundary (native v2):** The production OpenCode entry is [`index.ts`](index.ts). It owns native agent installation, role permissions, native MCP policy, native task/consult tools, catalog/routing, search fallback, and the v2 TUI. The detailed inventories below describe retained v1 modules and are maintenance guidance only; they are not evidence that those modules are registered by the active entry. Read [`PROJECT_STATE.md`](../../../../PROJECT_STATE.md), [`NATIVE_V2_MIGRATION.md`](../../../../NATIVE_V2_MIGRATION.md), and the native handoff before changing migration-sensitive code.
+
 **Generated:** 2026-08-07 / 51ab1e5b6
 
 ## STOP. THIS IS THE OPENCODE PLUGIN. QA IS MANDATORY. EVERY SINGLE TIME YOU CHANGE ANYTHING HERE.
@@ -27,13 +29,13 @@ Entry `index.ts` orchestrates a staged initialization across the directories bel
 
 | File | Purpose |
 |------|---------|
-| `index.ts` | Plugin entry; default-exports `pluginModule: PluginModule` with `{ id, server }` |
+| `index.ts` | Native v2 plugin entry; installs owned role Markdown, native permissions/MCP policy, and native task/consult tools |
 | `plugin-config.ts` | JSONC parse, multi-level merge (user + walked project), Zod v4 validation, migration |
 | `plugin-state.ts` | `createModelCacheState()`: model resolution cache shared across handlers |
-| `plugin-interface.ts` | 12 OpenCode hook handlers wired into `Hooks` (a further 2, `experimental.session.compacting` + `experimental.compaction.autocontinue`, are wired in `src/testing/create-plugin-module.ts`, for 14 total) |
-| `create-managers.ts` | TmuxSessionManager, BackgroundManager, SkillMcpManager, ConfigHandler |
-| `create-tools.ts` | SkillContext + AvailableCategories + ToolRegistry composition |
-| `create-hooks.ts` | 5-tier composition: `createCoreHooks() + createContinuationHooks() + createSkillHooks()` |
+| `plugin-interface.ts` | Retained v1 hook interface; not used by the native v2 entry |
+| `create-managers.ts` | Retained v1 manager composition; not used by the native v2 entry |
+| `create-tools.ts` | Retained v1 tool composition; native v2 uses `native-runtime/task-tools.ts` |
+| `create-hooks.ts` | Retained v1 hook composition; native v2 does not call it |
 | `create-runtime-tmux-config.ts` | `isTmuxIntegrationEnabled()` + `createRuntimeTmuxConfig()` |
 
 ## INITIALIZATION (7 STEPS)
