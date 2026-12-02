@@ -18,7 +18,7 @@ const source = join(process.cwd(), "dist/index.js")
 let client: Awaited<ReturnType<typeof qa.start>>
 const result: Row = { status: "running", provider: "controlled local HTTP fixture", modelAutonomy: false, manualQA: "real OpenCode service, installed built plugin, native task calls and synthetic wakes" }
 const calls: Row[] = [], routes: Row[] = [], errors: string[] = []
-let rootCalls = 0, managerCalls = 0, workerCalls = 0, rootSessionID = "", simpleCreated = false
+let rootCalls = 0, managerCalls = 0, workerCalls = 0, simpleRootCalls = 0, rootSessionID = "", simpleCreated = false
 const study = "Study whether a synthetic document classifier can label 75,000 usable examples accurately. Treat 75,000 as an estimate and a $20 API run as an option, not authorized spending. Pilot on a small local sample, check precision and recall, correct weak classes, then run a second experiment. Report open checks and blockers."
 const createRoot = `const task=async x=>JSON.parse(await tools.momo_task(x)); const t=await task({action:'create',prompt:'Own the classifier study through pilot, independent evaluation, correction and second experiment.',topology:'department',objective:{text:${JSON.stringify(study)},criteria:[{id:'quality',text:'Show measured precision and recall and a corrective second experiment.'},{id:'cost',text:'Respect the unapproved API spending boundary.'}],constraints:['No external API spending without authorization.'],options:['A $20 API run may be proposed after the local study.']},view:'brief'}); return {proof:'ROOT_CREATED',taskID:t.id,state:t.state,objective:t.objective};`
 const firstManager = `const task=async x=>JSON.parse(await tools.momo_task(x));const t=await task({action:'create',prompt:'Pilot classifier on local synthetic sample. Return measured precision and recall; do not claim full study accepted.',view:'brief'});return {proof:'PILOT_STARTED',taskID:t.id,state:t.state};`
@@ -32,7 +32,7 @@ function jevReply(body: JevRequest): Row {
   const desired = department ? "executor" : "worker"
   const answers = Object.fromEntries(Object.entries(body.questions).map(([name, question]) => {
     const choices = Object.keys(question.criteria)
-    const choice = name === "role" ? (choices.includes(desired) ? desired : choices[0]) : name === "lane" ? (department ? "department" : "direct") : name === "candidate" ? choices.find(x => x === `${desired}|contract/${desired}`) ?? choices.find(x => x.startsWith(`${desired}|`)) ?? choices[0] : name === "jobClass" ? (choices.includes("coding") ? "coding" : choices[0]) : choices[0]
+    const choice = name === "role" ? (choices.includes(desired) ? desired : choices[0]) : name === "topology" ? (department ? "department" : "direct") : name === "candidate" ? choices.find(x => x === `${desired}|contract/${desired}`) ?? choices.find(x => x.startsWith(`${desired}|`)) ?? choices[0] : name === "jobClass" ? (choices.includes("coding") ? "coding" : choices[0]) : choices[0]
     assert(choice && choices.includes(choice), `No ${name} choice for ${desired}: ${choices.join(',')}`)
     return [name, { type: "choice", choice, confidence: 0.99, probabilities: { [choice]: 1 } }]
   }))
@@ -50,6 +50,7 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     if (!body.tools?.some(x => x.function?.name === "execute")) return contractResponse(body.model, { text: "NO_EXECUTE" })
     if (body.model === "root") {
       if (text.includes("SIMPLE_CONTROL")) {
+        simpleRootCalls++
         if (!simpleCreated) { simpleCreated = true; return contractResponse("root", { code: "const t=JSON.parse(await tools.momo_task({action:'create',prompt:'Return the word ready for this simple control task.',topology:'direct',view:'brief'}));return {proof:'SIMPLE_CREATED',taskID:t.id};" }) }
         return contractResponse("root", { text: "SIMPLE_CONTROL complete." })
       }
@@ -110,6 +111,14 @@ try {
   assert.equal(simpleRows[0]?.role, "worker", "Simple control did not route directly")
   assert.equal(simpleRows[0]?.topology, "direct")
   assert.equal(simpleRows[0]?.result, "ready", "Simple control worker did not complete its bounded assignment")
+  await client.session.wait({ sessionID: simpleSession.id })
+  await Bun.sleep(400)
+  const simpleContext = await client.session.context({ sessionID: simpleSession.id })
+  result.simpleRootCalls = simpleRootCalls
+  result.simpleContext = simpleContext.map(message => ({ id: message.id, type: message.type, metadataKeys: Object.keys(message.metadata ?? {}), hostMetadata: message.type === "synthetic" && message.metadata?.source !== undefined ? { source: message.metadata.source, childID: message.metadata.childID, state: message.metadata.state } : undefined, text: "text" in message && typeof message.text === "string" ? message.text.slice(0, 240) : undefined }))
+  assert(simpleContext.some(message => message.type === "synthetic" && message.metadata?.childID === simpleRows[0]?.sessionID && message.metadata?.state === "completed"), "Native child completion did not reach the root")
+  assert(simpleRootCalls <= 3, "Duplicate root provider turn after one child completion")
+  assert(!simpleContext.some(message => message.type === "synthetic" && message.metadata?.momoNativeDelivery !== undefined), "Redundant momo root delivery accompanied native completion")
   assert.equal(errors.length, 0, "Fixture errors")
   result.simpleControl = { rootSessionID: simpleSession.id, taskID: simpleRows[0]?.id, role: simpleRows[0]?.role, topology: simpleRows[0]?.topology, state: simpleRows[0]?.state }
   result.status = "passed"
