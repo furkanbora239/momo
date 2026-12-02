@@ -131,9 +131,10 @@ user's dirty checkout may be ahead of `dev`; verify its exact commit or diff bef
 calling a local feature released.
 
 Historical v1 files under `src/agents/`, `src/tools/delegate-task/`,
-`src/features/background-agent/`, `src/hooks/` and `packages/*-core/` remain for
-retained adapters and reference. Their old catalog MCP, category fallback, prompt
-translator and sidebar instructions do not describe the active v2 entry.
+`src/features/background-agent/` and `src/hooks/` remain for retained adapters
+and reference. Their old catalog MCP, category fallback, prompt translator and
+sidebar instructions do not describe the active v2 entry. Shared core packages
+must be checked individually: for example, native routing imports `decision-core`.
 
 ## Conventions
 
