@@ -78,13 +78,16 @@ const model = Bun.serve({ port: 0, fetch: async (request) => {
   return new Response(`data: ${JSON.stringify(chunk(delta, null))}\n\ndata: ${JSON.stringify(chunk({}, call ? "tool_calls" : "stop"))}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
 } })
 const jev = Bun.serve({ port: 0, fetch: async request => {
-  const body = await request.json() as { state?: unknown; questions: { candidate: { criteria: Record<string, string> } } }
-  const choices = Object.keys(body.questions.candidate.criteria)
-  const state = (typeof body.state === "string" ? JSON.parse(body.state) : body.state) as { input?: { prompt?: string } }
-  const role = state.input?.prompt === "NATIVE_DEPT_PARENT" ? "planner" : "worker"
-  const choice = choices.find(key => key.startsWith(role + "|")) ?? choices[0]
-  if (choice === undefined) throw new Error("Integrated fixture has no eligible candidate")
-  return Response.json({ answers: { candidate: { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }, lane: { type: "choice", choice: role === "planner" ? "department" : "direct", confidence: 1, probabilities: role === "planner" ? { department: 1 } : { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } })
+  const body = await request.json() as { state?: unknown; questions: Record<string, { criteria: Record<string, string> }> }
+  const state = (typeof body.state === "string" ? JSON.parse(body.state) : body.state) as { input?: { prompt?: string }; brief?: { prompt?: string } }
+  const role = (state.input?.prompt ?? state.brief?.prompt) === "NATIVE_DEPT_PARENT" ? "planner" : "worker"
+  const answers = Object.fromEntries(Object.entries(body.questions).map(([name, question]) => {
+    const choices = Object.keys(question.criteria)
+    const choice = name === "topology" ? role === "planner" ? "department" : "direct" : name === "role" ? role : name === "jobClass" ? choices[0] : choices.find(key => key.startsWith(role + "|")) ?? choices[0]
+    if (!choice || !choices.includes(choice)) throw new Error(`Integrated fixture has no eligible ${name} choice`)
+    return [name, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
+  }))
+  return Response.json({ answers, usage: { input_tokens: 13, output_tokens: 5 } })
 } })
 const plugin = join(root, "plugin"); await mkdir(plugin)
 await writeFile(join(plugin, "package.json"), JSON.stringify({ name: "consumption-probe", type: "module", exports: { ".": "./index.js" } }))

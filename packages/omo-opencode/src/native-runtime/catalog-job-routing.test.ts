@@ -21,7 +21,7 @@ function fixture(cap = 1) {
     const body = await request.json() as { state: string; questions: JevQuestionSet }; requests.push(body)
     const answers = Object.fromEntries(Object.entries(body.questions).map(([key, question]) => {
       if (question.type !== "choice") throw new Error("expected choice")
-      const choice = key.startsWith("m") ? "suitable" : key === "jobClass" ? "coding" : key === "role" ? "worker" : key === "lane" ? "direct" : Object.keys(question.criteria)[0]!
+      const choice = key.startsWith("m") ? "suitable" : key === "jobClass" ? "coding" : key === "role" ? "worker" : key === "topology" ? "direct" : Object.keys(question.criteria)[0]!
       return [key, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
     }))
     return Response.json({ answers, usage: { input_tokens: 100, output_tokens: 1 } })
@@ -75,7 +75,7 @@ test("given assembled runtime routing, one catalog classification feeds later cl
   const router = createNativeRouter({ jev: routing.jev, accountant: routing.accountant, ...f.catalog, store: f.store, outcomes: { list: () => [] } })
   const result = await router.route({ decisionId: "success", prompt: "Implement a fix", parentRole: "orchestrator", rootSessionID: "root", parentSessionID: "root", kind: "task" })
   expect(result).toMatchObject({ kind: "selected", role: "worker", model: { providerID: "fixture", id: "one" } })
-  expect(f.requests).toHaveLength(4); expect(f.counts()).toMatchObject({ classifierGuards: 1, routingGuards: 3, advisorChecks: 0 })
+  expect(f.requests).toHaveLength(5); expect(f.counts()).toMatchObject({ classifierGuards: 1, routingGuards: 4, advisorChecks: 0 })
   expect(f.rows.filter(row => row.type === "jev_call" && row.status === "complete").map(row => row.type === "jev_call" ? row.purpose : "")).toEqual(["classification", "routing"])
 })
 

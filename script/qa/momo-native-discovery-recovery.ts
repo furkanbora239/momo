@@ -24,7 +24,7 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     const body = await request.json() as JevRequest
     return Response.json({ answers: Object.fromEntries(Object.entries(body.questions).map(([key, question]) => {
       const keys = Object.keys(question.criteria)
-      const choice = key === "jobClass" ? "coding" : key === "role" ? "worker" : key === "candidate" ? keys.find(value => value.startsWith("worker|qa-404/")) : key === "lane" ? "direct" : keys.includes("suitable") ? "suitable" : keys[0]
+      const choice = key === "jobClass" ? "coding" : key === "role" ? "worker" : key === "candidate" ? keys.find(value => value.startsWith("worker|qa-404/")) : key === "topology" ? "direct" : keys.includes("suitable") ? "suitable" : keys[0]
       assert(choice && keys.includes(choice), `Invalid QA choice ${key}`)
       return [key, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
     })), usage: { input_tokens: 17, output_tokens: 11 } })

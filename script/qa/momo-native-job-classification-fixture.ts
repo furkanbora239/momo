@@ -14,7 +14,7 @@ export function reply(body: JevRequest) {
       choice = model.model.id.startsWith(classId ?? "missing") ? "suitable" : "unsuitable"
     } else if (key === "jobClass") choice = state.brief?.prompt?.includes("RESEARCH") ? "research" : "coding"
     else if (key === "role") choice = "worker"
-    else if (key === "lane") choice = "direct"
+    else if (key === "topology") choice = "direct"
     else if (key === "candidate") choice = Object.keys(question.criteria).find(value => value === `worker|class-workers/${state.jobClass}-a`)
     assert(choice && Object.hasOwn(question.criteria, choice), "Unsupported fixture question: " + key)
     return [key, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }]
@@ -22,13 +22,14 @@ export function reply(body: JevRequest) {
   return { answers, usage: { input_tokens: 23, output_tokens: 5000 } }
 }
 export function assertRouting(requests: JevRequest[], modelIDs: string[], taskCount = 2) {
-  assert.equal(requests.length, taskCount * 3, "Each task requires three routing HTTP stages")
-  for (let index = 0; index < requests.length; index += 3) {
-    const [job, role, model] = requests.slice(index, index + 3)
-    assert(job && role && model)
+  assert.equal(requests.length, taskCount * 4, "Each root task requires four routing HTTP stages")
+  for (let index = 0; index < requests.length; index += 4) {
+    const [topology, job, role, model] = requests.slice(index, index + 4)
+    assert(topology && job && role && model)
+    assert.deepEqual(Object.keys(topology.questions), ["topology"])
     assert.deepEqual(Object.keys(job.questions), ["jobClass"])
     assert.deepEqual(Object.keys(role.questions).sort(), ["role"])
-    for (const body of [job, role]) for (const id of modelIDs) assert(!JSON.stringify(body).includes(id), "Early routing stage leaked model identity")
+    for (const body of [topology, job, role]) for (const id of modelIDs) assert(!JSON.stringify(body).includes(id), "Early routing stage leaked model identity")
     assert.deepEqual(Object.keys(model.questions), ["candidate"])
     const jobClass = (JSON.parse(model.state) as { jobClass: string }).jobClass
     assert(Object.keys(model.questions.candidate!.criteria).every(key => key.startsWith(`worker|class-workers/${jobClass}-`)), "Model stage leaked another class or role")
