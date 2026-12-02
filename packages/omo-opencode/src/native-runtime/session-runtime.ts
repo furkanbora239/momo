@@ -177,7 +177,7 @@ export function createNativeSessionRuntime(input: {
     const messageID = deliveryMessageID(args.taskID)
     const api = await client()
     if (await inspectDelivery({ parentSessionID: args.parentSessionID, messageID }) === "delivered") return { status: "delivered" }
-    if (task.parentSessionID === task.rootSessionID && await nativeChildResultDelivered(api, args.parentSessionID, task)) return { status: "delivered" }
+    if (task.parentSessionID === task.rootSessionID && await nativeChildResultDelivered(api, args.parentSessionID, task, args.result)) return { status: "delivered" }
     if (task.parentSessionID === task.rootSessionID) {
       const queued = (await api.session.inbox.list({ sessionID: args.parentSessionID })).find(item => item.id === messageID)
       if (queued?.delivery === "steer") return { status: "admitted" }
@@ -200,17 +200,19 @@ export function createNativeSessionRuntime(input: {
     return { status: "admitted" }
   }
 
-  async function nativeChildResultDelivered(api: NativeV2Client, parentSessionID: string, task: NativeTask): Promise<boolean> {
-    if (!task.sessionID || task.state !== "succeeded") return false
+  async function nativeChildResultDelivered(api: NativeV2Client, parentSessionID: string, task: NativeTask, result: string): Promise<boolean> {
+    if (!task.sessionID || task.state !== "succeeded" || task.result !== result || task.attempts !== 1) return false
+    const opening = `<background-result kind="subagent" sessionID="${task.sessionID}" state="completed" description="momo task ${task.id}">\n`
+    const closing = "\n</background-result>"
     try {
       const messages = await api.session.context({ sessionID: parentSessionID })
       return messages.some((message) => message.type === "synthetic" &&
+        message.metadata?.source === "subagent" &&
         message.metadata?.childID === task.sessionID &&
         message.metadata?.state === "completed" &&
-        message.text.startsWith('<background-result kind="subagent" ') &&
-        message.text.includes(`sessionID="${task.sessionID}"`) &&
-        message.text.includes('state="completed"') &&
-        message.text.includes(`description="momo task ${task.id}"`))
+        message.text.startsWith(opening) &&
+        message.text.endsWith(closing) &&
+        message.text.slice(opening.length, -closing.length).trim() === result.trim())
     } catch (_error) {
       return false
     }

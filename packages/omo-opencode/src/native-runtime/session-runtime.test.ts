@@ -230,6 +230,7 @@ describe("native V2 session runtime", () => {
   it("uses the delivered native child result without waking the root a second time", async () => {
     const h = harness()
     h.task.state = "succeeded"
+    h.task.result = "done"
     h.setContext([{ id: "host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
     expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "delivered" })
     expect(h.calls.filter((call) => ["synthetic", "inbox.update"].includes(call.name))).toHaveLength(0)
@@ -238,6 +239,7 @@ describe("native V2 session runtime", () => {
   it("keeps root notification when a native result belongs to another child", async () => {
     const h = harness()
     h.task.state = "succeeded"
+    h.task.result = "done"
     h.setContext([{ id: "other-host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: "ses_other", state: "completed" }, text: '<background-result kind="subagent" sessionID="ses_other" state="completed" description="momo task other">\ndone\n</background-result>' }])
     expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
     expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
@@ -246,8 +248,26 @@ describe("native V2 session runtime", () => {
   it("keeps root notification for a synthetic lookalike without host child ownership", async () => {
     const h = harness()
     h.task.state = "succeeded"
-    h.setContext([{ id: "lookalike", type: "synthetic", time: { created: 2 }, metadata: { source: "other" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
+    h.task.result = "done"
+    h.setContext([{ id: "lookalike", type: "synthetic", time: { created: 2 }, metadata: { source: "other", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
     expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
+  it("keeps root notification for a host marker with stale body or an earlier attempt", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "current result"
+    const marker = (body: string) => ({ id: "host-result", type: "synthetic" as const, time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\n${body}\n</background-result>` })
+    h.setContext([marker("old result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+
+    h.inbox.clear()
+    h.calls.length = 0
+    h.task.attempts = 2
+    h.setContext([marker("current result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
     expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
   })
 
