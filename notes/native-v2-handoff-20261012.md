@@ -1,4 +1,10 @@
-# momo native v2: resume here (2026-10-12)
+# momo native v2: October 2026 handoff archive
+
+> Historical checkpoint. Native activation PR #34 and subsequent work are merged
+> into `dev`. The branches, worktrees, pending checks and "next" actions below
+> describe the October handoff and must not be followed as a current work queue.
+> Start with [PROJECT_STATE.md](../PROJECT_STATE.md),
+> [NATIVE_V2_MIGRATION.md](../NATIVE_V2_MIGRATION.md) and current Git/PR state.
 
 This is the current handoff and execution roadmap. It supersedes the verification and outstanding-work sections of `native-v2-checkpoint-20261012.md`. Implementation and local/native acceptance are complete. SDK #30, engine #31, manager #32 and runtime #33 are merged into dev. [PR #34](https://github.com/furkanbora239/momo/pull/34) is the final dev delivery gate; its current GitHub state supersedes this publication snapshot. Do not reimplement completed slices. Main promotion and npm publishing are separate.
 
