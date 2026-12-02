@@ -18,7 +18,8 @@ const source = join(process.cwd(), "dist/index.js")
 let client: Awaited<ReturnType<typeof qa.start>>
 const result: Row = { status: "running", provider: "controlled local HTTP fixture", modelAutonomy: false, manualQA: "real OpenCode service, installed built plugin, native task calls and synthetic wakes" }
 const calls: Row[] = [], routes: Row[] = [], errors: string[] = []
-let rootCalls = 0, managerCalls = 0, workerCalls = 0, simpleRootCalls = 0, rootSessionID = "", simpleCreated = false
+let rootCalls = 0, managerCalls = 0, workerCalls = 0, simpleRootCalls = 0, rootSessionID = "", simpleCreated = false, inferredCreated = false
+const inferredStudy = "A preliminary pilot of the document classifier should test a larger study targeting about 75,000 usable examples. Evaluate weak classes, correct them, and repeat the experiment before deciding whether to propose a paid API run."
 const study = "Study whether a synthetic document classifier can label 75,000 usable examples accurately. Treat 75,000 as an estimate and a $20 API run as an option, not authorized spending. Pilot on a small local sample, check precision and recall, correct weak classes, then run a second experiment. Report open checks and blockers."
 const createRoot = `const task=async x=>JSON.parse(await tools.momo_task(x)); const t=await task({action:'create',prompt:'Own the classifier study through pilot, independent evaluation, correction and second experiment.',topology:'department',objective:{text:${JSON.stringify(study)},criteria:[{id:'quality',text:'Show measured precision and recall and a corrective second experiment.'},{id:'cost',text:'Respect the unapproved API spending boundary.'}],constraints:['No external API spending without authorization.'],options:['A $20 API run may be proposed after the local study.']},view:'brief'}); return {proof:'ROOT_CREATED',taskID:t.id,state:t.state,objective:t.objective};`
 const firstManager = `const task=async x=>JSON.parse(await tools.momo_task(x));const t=await task({action:'create',prompt:'Pilot classifier on local synthetic sample. Return measured precision and recall; do not claim full study accepted.',view:'brief'});return {proof:'PILOT_STARTED',taskID:t.id,state:t.state};`
@@ -28,7 +29,7 @@ const finalJudge = `const task=async x=>JSON.parse(await tools.momo_task(x));con
 function jevReply(body: JevRequest): Row {
   const state = JSON.parse(body.state) as { input?: { prompt?: string; topology?: string; requiredRole?: string }; brief?: { prompt?: string }; prompt?: string; topology?: string; requiredRole?: string }
   const prompt = state.input?.prompt ?? state.brief?.prompt ?? state.prompt ?? ""
-  const department = state.input?.topology === "department" || state.topology === "department" || state.input?.requiredRole === "executor" || state.requiredRole === "executor" || prompt.includes("Own the classifier study") || prompt.includes("Own correction")
+  const department = state.input?.topology === "department" || state.topology === "department" || state.input?.requiredRole === "executor" || state.requiredRole === "executor" || prompt.includes("Own the classifier study") || prompt.includes("Own correction") || prompt.includes("75,000 usable examples") && prompt.includes("pilot")
   const desired = department ? "executor" : "worker"
   const answers = Object.fromEntries(Object.entries(body.questions).map(([name, question]) => {
     const choices = Object.keys(question.criteria)
@@ -49,6 +50,10 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     calls.push({ model: body.model, messageCount: body.messages.length, latest: text.slice(-300), execute: body.tools?.some(x => x.function?.name === "execute") })
     if (!body.tools?.some(x => x.function?.name === "execute")) return contractResponse(body.model, { text: "NO_EXECUTE" })
     if (body.model === "root") {
+      if (text.includes(inferredStudy)) {
+        if (!inferredCreated) { inferredCreated = true; return contractResponse("root", { code: "const t=JSON.parse(await tools.momo_task({action:'create',prompt:'Run a preliminary pilot of the classifier for the full study.',view:'brief'}));return {proof:'INFERRED_CREATED',taskID:t.id,role:t.role,topology:t.topology};" }) }
+        return contractResponse("root", { text: "The owning department is preparing the pilot and evaluation." })
+      }
       if (text.includes("SIMPLE_CONTROL")) {
         simpleRootCalls++
         if (!simpleCreated) { simpleCreated = true; return contractResponse("root", { code: "const t=JSON.parse(await tools.momo_task({action:'create',prompt:'Return the word ready for this simple control task.',topology:'direct',view:'brief'}));return {proof:'SIMPLE_CREATED',taskID:t.id};" }) }
@@ -64,6 +69,7 @@ const server = Bun.serve({ port: 0, async fetch(request) {
     }
     if (body.model === "executor") {
       managerCalls++
+      if (text.includes("Run a preliminary pilot of the classifier for the full study.")) return contractResponse("executor", { text: "Pilot plan: evaluate weak classes, correct them, and repeat before any paid run." })
       if (text.includes("Own correction and second local experiment")) {
         if (text.includes("SECOND WORKER:")) return contractResponse("executor", { text: "SECOND: after correcting weak classes, precision 0.83, recall 0.78. Local synthetic sample only. No paid API used." })
         if (text.includes("SECOND_STARTED")) return contractResponse("executor", { text: "SECOND_STARTED; waiting for child result." })
@@ -119,6 +125,14 @@ try {
   assert(simpleContext.some(message => message.type === "synthetic" && message.metadata?.childID === simpleRows[0]?.sessionID && message.metadata?.state === "completed"), "Native child completion did not reach the root")
   assert(simpleRootCalls <= 3, "Duplicate root provider turn after one child completion")
   assert(!simpleContext.some(message => message.type === "synthetic" && message.metadata?.momoNativeDelivery !== undefined), "Redundant momo root delivery accompanied native completion")
+  const inferredSession = await client.session.create({ location: { directory: qa.project }, agent: "momo-orchestrator", model: { providerID: "contract", id: "root" } })
+  await client.session.prompt({ sessionID: inferredSession.id, text: inferredStudy })
+  const inferredRows = await until(() => tasks(inferredSession.id), values => values.some(row => row.state === "succeeded"), "inferred department control", 30000)
+  assert.equal(inferredRows.length, 1)
+  assert.equal(inferredRows[0]?.role, "executor", "Full multi-phase brief did not infer a department")
+  assert.equal(inferredRows[0]?.topology, "department")
+  assert.equal((inferredRows[0]?.objective as Row | undefined)?.text, inferredStudy, "Original user objective was not anchored before inference")
+  result.inferredControl = { rootSessionID: inferredSession.id, taskID: inferredRows[0]?.id, role: inferredRows[0]?.role, topology: inferredRows[0]?.topology, state: inferredRows[0]?.state }
   assert.equal(errors.length, 0, "Fixture errors")
   result.simpleControl = { rootSessionID: simpleSession.id, taskID: simpleRows[0]?.id, role: simpleRows[0]?.role, topology: simpleRows[0]?.topology, state: simpleRows[0]?.state }
   result.status = "passed"
