@@ -1,5 +1,7 @@
 # src/tools/background-task/ — Background Task Tool Wrappers
 
+> **Retained v1 wrapper:** Native v2 background execution is durable native task state under `native-task/`; these wrappers are not registered by the native entry.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

@@ -1,5 +1,7 @@
 # omo.json Configuration Reference
 
+> This page describes the shared configuration file and retained harness adapters. For the active OpenCode v2 subset, use the [native configuration reference](configuration.md). Its v1 agent, category and CodeGraph sections do not imply those features are registered by the native entry.
+
 `omo.json` (or `omo.jsonc`) is the single harness-spanning configuration surface owned by [`@oh-my-opencode/omo-config-core`](../../packages/omo-config-core/AGENTS.md). It is the only config file read by the OpenCode plugin, by the Senpi adapter (task, codegraph, config-watch), and by the Codex codegraph loader. The legacy OpenCode-family files (`oh-my-openagent.json[c]` / `oh-my-opencode.json[c]`) and `~/.omo/config.jsonc` are read by nothing but the migration engine (see [Migration from legacy files](#migration-from-legacy-files)).
 
 Files may be JSONC: `//` comments and trailing commas are allowed. Strict typed blocks reject unknown keys and report a diagnostic rather than silently ignoring them. The `[opencode]` block is intentionally a freeform record so it can carry the full plugin configuration.
@@ -114,7 +116,7 @@ Source: `packages/omo-config-core/src/schema/config.ts`.
 
 ### Harness blocks
 
-`[opencode]` is a freeform record: it carries the full OpenCode plugin configuration documented in [`docs/reference/configuration.md`](./configuration.md) (background tasks, tmux, hooks, skills, and every other plugin key), and the strict schema does not validate its contents. `[senpi]` and `[codex]` are typed blocks accepting the shared base keys (`categories`, `agents`, `codegraph`, `task`, `teams`, `models`, `memory`, `telemetry`), so a harness-specific override stays schema-checked.
+`[opencode]` is a freeform record at the shared schema layer. The active native OpenCode entry parses only its [native configuration](configuration.md) fields. Other keys documented in the [archived v1 reference](../archive/opencode-v1/configuration.md) may remain in the file without activating their old hooks or agent/category routing. `[senpi]` and `[codex]` are typed blocks accepting the shared base keys (`categories`, `agents`, `codegraph`, `task`, `teams`, `models`, `memory`, `telemetry`).
 
 Security invariant: the OpenCode plugin honors `mcp_env_allowlist` and `browser_automation_engine.playwright_mcp_args` only from the user layer, including the user layer's own active profile block. Project layers cannot extend them.
 
@@ -379,7 +381,7 @@ Before the unification, the OpenCode plugin read a walked `oh-my-openagent.json[
 - Sources move to `~/.omo/migration-backup-<UTC timestamp>-opencode-config/` (project sources to `<project>/.omo/migration-backup-<UTC timestamp>/`).
 - Triggers: OpenCode plugin startup, Senpi startup, and install run both migration groups; Codex startup runs only the `config.jsonc` group; `oh-my-openagent config migrate` runs both on demand (`--dry-run`, `--json`).
 
-Full user-facing detail: [`docs/reference/configuration.md`](./configuration.md#migration).
+For active OpenCode settings, see the [native configuration reference](configuration.md). This migration section describes how older files were imported; it does not activate v1 features in the native entry.
 
 ## Mixed-version compatibility
 

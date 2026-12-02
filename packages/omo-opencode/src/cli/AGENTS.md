@@ -1,5 +1,7 @@
 # src/cli/ — CLI: install, run, doctor, mcp (oauth), refresh-model-capabilities, get-local-version, version, boulder, cleanup, ulw-loop
 
+> **Path boundary:** The public `run` command is wired through [`run/index.ts`](run/index.ts), which re-exports [`native-run/`](native-run/). Old `run/runner.ts` and agent-resolution helpers are retained implementation, not the current public launcher. Check each command's actual wiring before using the inventories below.
+
 **Generated:** 2026-07-03
 
 ## OVERVIEW
@@ -11,7 +13,7 @@ Commander.js CLI with 10 commands (`sparkshell` removed 2026-07). Entry: `index.
 | Command | Purpose | Key Logic |
 |---------|---------|-----------|
 | `install` | Interactive/non-interactive setup | Provider selection → config gen → plugin registration |
-| `run <message>` | Non-interactive session launcher | Agent resolution (flag → env → config → Sisyphus) |
+| `run <message>` | Native v2 session launcher | `run/index.ts` re-exports `native-run/` |
 | `doctor` | 4-category health checks | System, Config, Tools, Models |
 | `get-local-version` | Version detection | Installed vs npm latest |
 | `version` | Print plugin version | Trivial 2-line subcommand |
@@ -47,12 +49,8 @@ cli/
 │       ├── config.ts            # JSONC validity, Zod schema
 │       ├── tools.ts             # AST-Grep, LSP, GH CLI, MCP
 │       └── model-resolution.ts  # Cache, resolution, overrides (6 sub-files)
-├── run/                         # Session launcher
-│   ├── runner.ts                # Main orchestration
-│   ├── agent-resolver.ts        # Flag → env → config → Sisyphus
-│   ├── session-resolver.ts      # Create/resume sessions
-│   ├── event-handlers.ts        # Event processing
-│   └── poll-for-completion.ts   # Wait for todos/background tasks
+├── native-run/                  # Current public run implementation
+├── run/                         # Barrel re-export plus retained old internals
 └── mcp-oauth/                   # OAuth token management
 ```
 

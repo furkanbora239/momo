@@ -1,4 +1,6 @@
-# Monitor Reference
+# Monitor Reference (retained v1 feature)
+
+> The active OpenCode v2 entry does not register the former monitor tool. Use native task status and OpenCode session visibility for current work. The content below documents retained v1 code.
 
 Monitor runs non-interactive shell commands in the background and streams their output back into the primary agent session. It is meant for long-running observation tasks, such as watching a dev server, test watcher, log tail, or build process while the agent continues working.
 

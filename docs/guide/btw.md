@@ -1,4 +1,6 @@
-# BTW Side Conversations
+# BTW Side Conversations (retained v1 feature)
+
+> This feature is not registered by momo's active OpenCode v2 entry. Use OpenCode's native sessions for separate conversations. The following describes the retained v1 implementation for historical reference.
 
 `/btw` opens a temporary side conversation without interrupting or adding
 messages to the main conversation.

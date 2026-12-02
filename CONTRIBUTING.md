@@ -1,4 +1,4 @@
-# Contributing to Oh My OpenCode
+# Contributing to momo
 
 First off, thanks for taking the time to contribute! This document provides guidelines and instructions for contributing to momo, the token-efficient fork of oh-my-openagent.
 
@@ -18,10 +18,6 @@ First off, thanks for taking the time to contribute! This document provides guid
   - [Build Commands](#build-commands)
   - [Code Style & Conventions](#code-style--conventions)
 - [Making Changes](#making-changes)
-  - [Adding a New Agent](#adding-a-new-agent)
-  - [Adding a New Hook](#adding-a-new-hook)
-  - [Adding a New Tool](#adding-a-new-tool)
-  - [Adding a New MCP Server](#adding-a-new-mcp-server)
 - [QA Discipline](#qa-discipline)
 - [Pull Request Process](#pull-request-process)
   - [PR Checklist](#pr-checklist)
@@ -47,7 +43,7 @@ This includes:
 
 - **Global Accessibility**: English allows contributors from all regions to collaborate effectively
 - **Consistency**: A single language keeps discussions organized and searchable
-- **Open Source Best Practice**: Most successful open-source projects use English as the lingua franca
+- **Shared Review Language**: A common language keeps repository discussions searchable
 
 ### Need Help with English?
 
@@ -70,8 +66,8 @@ If English isn't your first language, don't worry! We value your contributions r
 
 ```bash
 # Clone the repository (with the frontend provenance submodules)
-git clone --recurse-submodules https://github.com/code-yeongyu/oh-my-openagent.git
-cd oh-my-openagent
+git clone --recurse-submodules https://github.com/furkanbora239/momo.git
+cd momo
 
 # If you cloned without --recurse-submodules, initialize them now (non-fatal offline):
 git submodule update --init --recursive
@@ -95,31 +91,21 @@ After making changes, you can test your local build in OpenCode:
    bun run build
    ```
 
-2. **Update your OpenCode config** (`~/.config/opencode/opencode.json` or `opencode.jsonc`):
-
-   Built dist (after `bun run build`):
+2. **Register the package root** in OpenCode v2 configuration:
 
    ```json
    {
-     "plugin": ["file:///absolute/path/to/oh-my-openagent/dist/index.js"]
+     "plugins": ["file:///absolute/path/to/momo"]
    }
    ```
 
-   Source mode (no build needed):
+   Use an absolute path to this checkout. OpenCode loads the package's `./tui`
+   export from the same registration. Remove duplicate installed momo or upstream
+   entries before testing. See [the install guide](README.md#install-from-this-checkout).
 
-   ```json
-   {
-     "plugin": ["file:///absolute/path/to/oh-my-openagent/packages/omo-opencode/src/index.ts"]
-   }
-   ```
-
-   The path must be **absolute** and contain a recognizable project name plus `(src|dist)/index.(ts|js)`. A relative `file://./...` path will not be detected by the installer.
-
-   > **Note**: Remove `"oh-my-openagent"` or `"oh-my-opencode"` from the plugin array if they exist, to avoid conflicts with the npm version.
-
-3. **Restart OpenCode** to load the changes.
-
-4. **Verify** the plugin is loaded by checking for OmO agent availability or startup messages.
+3. **Restart OpenCode** and verify the native orchestrator and `momo_task` surface.
+   For behavior changes, use the isolated `opencode-qa` skill and a built bundle;
+   a local smoke test is not the release QA gate.
 
 ## Branching & Repository Rules
 
@@ -182,53 +168,23 @@ For containerized environments, run `script/agent/qa-docker.sh` (isolated QA con
 
 ## Project Structure
 
-The repository is a monorepo with layered packages under `packages/`.
+The active OpenCode v2 entry is `packages/omo-opencode/src/index.ts`:
 
-```
-oh-my-opencode/
-├── packages/
-│   ├── omo-opencode/          # OpenCode Ultimate edition adapter and build entry
-│   │   └── src/
-│   │       ├── index.ts         # Thin wrapper default-exporting PluginModule via createPluginModule()
-│   │       ├── plugin-config.ts # JSONC multi-level config (Zod v4)
-│   │       ├── agents/          # agent factories (Sisyphus, Hephaestus, Oracle, ...)
-│   │       ├── hooks/           # lifecycle hooks, 5-tier composition (see AGENTS.md for current counts)
-│   │       ├── tools/           # native tool dirs, config-gated (LSP via MCP, ast-grep via skill)
-│   │       ├── mcp/             # built-in MCPs: remote (websearch, context7, grep_app) + local stdio (lsp, codegraph)
-│   │       ├── features/        # feature modules (background-agent, skill-loader, tmux, MCP-OAuth, boulder-state, monitor, ...)
-│   │       ├── config/          # Zod v4 schema system
-│   │       ├── shared/          # Cross-cutting utilities
-│   │       ├── cli/             # CLI: install, run, doctor, mcp-oauth, boulder, ulw-loop (Commander.js)
-│   │       ├── plugin/          # OpenCode hook handlers + 5-tier hook composition
-│   │       └── plugin-handlers/ # 6-phase config loading pipeline
-│   ├── omo-codex/               # Codex Light edition / lazycodex
-│   ├── utils/                   # Core package
-│   ├── model-core/              # Core package
-│   ├── prompts-core/            # Core package
-│   ├── rules-engine/            # Core package
-│   ├── agents-md-core/          # Core package
-│   ├── comment-checker-core/    # Core package
-│   ├── hashline-core/           # Core package
-│   ├── boulder-state/           # Core package
-│   ├── telemetry-core/          # Core package
-│   ├── lsp-core/                # Core package
-│   ├── mcp-stdio-core/          # Core package
-│   ├── tmux-core/               # Core package
-│   ├── claude-code-compat-core/ # Core package
-│   ├── skills-loader-core/      # Core package
-│   ├── mcp-client-core/         # Core package
-│   ├── openclaw-core/           # Core package
-│   ├── team-core/               # Core package
-│   ├── delegate-core/           # Core package
-│   ├── lsp-tools-mcp/           # MCP package
-│   ├── lsp-daemon/              # MCP package
-│   ├── git-bash-mcp/            # MCP package
-│   ├── shared-skills/           # Cross-harness SKILL.md bundle
-│   └── web/                     # Marketing site (Next.js 15 + Cloudflare Workers)
-└── dist/                        # Build output (ESM + .d.ts)
-```
+| Path | Responsibility |
+| ---- | -------------- |
+| `packages/omo-opencode/assets/native-agents/` | One owned markdown body per native role |
+| `packages/omo-opencode/src/native-runtime/` | Task and consultation tools, caller identity, role policy and session bridge |
+| `packages/omo-opencode/src/native-task/` | Durable tasks, scheduling, questions, delivery and recovery |
+| `packages/omo-opencode/src/native-routing/` and `src/native-catalog/` | Jev decisions, candidate facts, model cards, research and ledgers |
+| `packages/omo-opencode/src/native-mcp/` and `src/native-search/` | Project MCP controls and bundled LSP/ast-grep search |
+| `packages/omo-opencode/src/cli/native-run/` and `src/v2/tui/` | Native CLI and TUI controls |
+| `packages/*-core/` | Shared harness-neutral packages |
+| `packages/omo-codex/`, `packages/omo-senpi/`, `packages/senpi-task/`, `packages/omo-native/` | Retained other adapters |
 
-The multi-harness adapters are kept in-tree (disabled by default); see `AGENTS.md` for the current layout.
+The older `src/agents/`, `src/hooks/`, `src/tools/`, `src/mcp/` and `src/plugin/`
+wiring is retained history and other-adapter support. It is not the path to add a
+native OpenCode v2 role or lifecycle action. Read [PROJECT_STATE.md](PROJECT_STATE.md)
+and [NATIVE_V2_MIGRATION.md](NATIVE_V2_MIGRATION.md) before implementation.
 
 ## Development Workflow
 
@@ -282,67 +238,24 @@ Tests are co-located as `*.test.ts` files and follow a given/when/then style.
 
 ## Making Changes
 
-### Adding a New Agent
+For an OpenCode v2 role, edit its owned body in
+`packages/omo-opencode/assets/native-agents/` and the native registration/role policy
+that makes it available. Inspect the actual registration and permissions first;
+new names need an explicit role and tool boundary. Avoid adding a legacy agent
+factory to `src/agents/` for native behavior.
 
-1. Create a new `.ts` file in `packages/omo-opencode/src/agents/`
-2. Export a factory `createXyzAgent(model): AgentConfig` where `AgentConfig` is imported from `@opencode-ai/sdk`
-3. Set the static `.mode` property on the factory to `"primary"`, `"subagent"`, or `"all"`
-4. Add the factory to the `agentSources` record in `packages/omo-opencode/src/agents/builtin-agents.ts`
-5. Add the new name to the `BuiltinAgentName` union in `packages/omo-opencode/src/agents/types.ts` AND to `BuiltinAgentNameSchema` (plus `OverridableAgentNameSchema` if it should be user-overridable) in `packages/omo-opencode/src/config/schema/agent-names.ts`. The schema enum is what `build:schema` emits, so updating only `types.ts` will not change the published JSON schema.
-6. Run `bun run build:schema` to regenerate the JSON schema
-7. Special agents (Sisyphus, Hephaestus, Atlas, Prometheus) have dedicated wiring under `packages/omo-opencode/src/agents/builtin-agents/`; a plain subagent only needs the `agentSources` entry from step 4
+For a task or consultation operation, update the native runtime/tool validator and
+its versioned help together, then the durable task engine if state changes. Keep
+caller identity derived from OpenCode context and exercise authorization at both
+model-facing discovery and execution. For routing, follow the native
+catalog/routing types and preserve unknown facts, caller selection and ledger
+identity. For external MCPs, follow `src/native-mcp/` project policy and native
+startup adoption; do not register a v1 built-in MCP as an alternate native path.
 
-```typescript
-// packages/omo-opencode/src/agents/my-agent.ts
-import type { AgentConfig } from "@opencode-ai/sdk";
-
-export function createMyAgent(model: string): AgentConfig {
-  return {
-    name: "my-agent",
-    model,
-    description: "Description of what this agent does",
-    prompt: `Your agent's system prompt here`,
-    temperature: 0.1,
-    // ... other config
-  };
-}
-
-createMyAgent.mode = "subagent" as const;
-```
-
-### Adding a New Hook
-
-1. Create a new directory in `packages/omo-opencode/src/hooks/` (kebab-case)
-2. Implement `createXyzHook(deps)` returning an object keyed by OpenCode hook names (for example `"tool.execute.before"`, `"chat.message"`, `"event"`) whose values are `(input, output) => void` handlers
-3. Re-export from `packages/omo-opencode/src/hooks/index.ts`
-4. Wire the hook into the matching tier composer in `packages/omo-opencode/src/plugin/hooks/create-*-hooks.ts` (Session / ToolGuard / Transform / Continuation / Skill) via `safeHook()`
-5. Add the hook name to `HookNameSchema` in `packages/omo-opencode/src/config/schema/hooks.ts`
-
-```typescript
-// packages/omo-opencode/src/hooks/my-hook/index.ts
-export function createMyHook(deps: { logger: Logger }) {
-  return {
-    "chat.message": async (input: ChatMessageInput, output: ChatMessageOutput) => {
-      // Hook logic here
-    },
-  };
-}
-```
-
-### Adding a New Tool
-
-1. Create a new directory in `packages/omo-opencode/src/tools/<name>/`
-2. Export a factory `createXyzTool(ctx): ToolDefinition` built with `tool({...})` from `@opencode-ai/plugin`
-3. Register the factory in the `ToolRegistryFactories` type and `defaultToolRegistryFactories` record in `packages/omo-opencode/src/plugin/tool-registry-factories.ts`
-4. Wire it into `createCoreTools()` in `tool-registry-core-tools.ts` for always-on tools, or a gated record in `tool-registry-gated-tools.ts` spread in `packages/omo-opencode/src/plugin/tool-registry.ts`
-5. Export from `packages/omo-opencode/src/tools/index.ts`
-
-### Adding a New MCP Server
-
-1. Create a config factory in `packages/omo-opencode/src/mcp/<name>.ts` returning a `RemoteMcpConfig` (type `"remote"`, url) or `LocalMcpConfig` (type `"local"`, command)
-2. Register it inside `createBuiltinMcps()` in `packages/omo-opencode/src/mcp/index.ts`
-3. Add the MCP name to `McpNameSchema` in `packages/omo-opencode/src/mcp/types.ts`
-4. Document in README if it requires external setup
+The old agent factories, hook composers, tool registries and MCP registration are
+still relevant to retained legacy adapters. If changing those deliberately, check
+that adapter's own `AGENTS.md` and tests. Their historical API steps are recorded in
+Git history rather than presented as the default OpenCode contribution path here.
 
 ## QA Discipline
 

@@ -5,6 +5,8 @@ description: Developer reference for the Sisyphus-Junior category-spawned execut
 
 # src/agents/sisyphus-junior/ -- Category-Spawned Executor
 
+> **Retained v1 agent:** Native v2 uses the owned `momo-worker` Markdown role and native task runtime. This factory is not loaded by the native entry; keep it only for legacy OpenCode/category maintenance.
+
 **Generated:** 2026-05-18
 
 ## OVERVIEW

@@ -5,6 +5,8 @@ description: Developer reference for all 11 Oh My OpenAgent agent definitions, f
 
 # src/agents/ — 11 Agent Definitions
 
+> **Legacy module boundary:** These TypeScript factories belong to the retained v1 OpenCode path and are not loaded by the native v2 entry. Native v2 role bodies are the owned Markdown files in [`assets/native-agents/`](../../assets/native-agents/) and are installed by `native-runtime/agents/`. Keep this guide for legacy maintenance; do not add native roles here or infer runtime registration from this inventory.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

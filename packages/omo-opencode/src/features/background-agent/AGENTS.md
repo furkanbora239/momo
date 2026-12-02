@@ -1,5 +1,7 @@
 # src/features/background-agent/ — Core Orchestration Engine
 
+> **Retained v1 feature:** This background-session manager is outside the native v2 entry. Native v2 scheduling, restart, delivery, and cancellation are implemented under `native-task/`; do not wire this manager back into `src/index.ts` as a v2 replacement.
+
 **Generated:** 2026-05-20
 
 ## OVERVIEW

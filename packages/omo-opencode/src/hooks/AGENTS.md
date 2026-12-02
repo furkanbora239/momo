@@ -1,5 +1,7 @@
 # src/hooks/ -- ~54 Lifecycle Hooks Across 62 Dirs
 
+> **Legacy path:** These hook composers are retained v1 OpenCode infrastructure and are not registered by the native v2 [`src/index.ts`](../index.ts). Native v2 uses OpenCode's native permission/session surfaces plus `native-runtime/`; do not treat the hook counts below as active native behavior or reintroduce the v1 hook bridge during migration work.
+
 **Generated:** 2026-07-17
 
 ## OVERVIEW
