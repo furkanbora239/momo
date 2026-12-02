@@ -177,6 +177,7 @@ export function createNativeSessionRuntime(input: {
     const messageID = deliveryMessageID(args.taskID)
     const api = await client()
     if (await inspectDelivery({ parentSessionID: args.parentSessionID, messageID }) === "delivered") return { status: "delivered" }
+    if (task.parentSessionID === task.rootSessionID && await nativeChildResultDelivered(api, args.parentSessionID, task)) return { status: "delivered" }
     if (task.parentSessionID === task.rootSessionID) {
       const queued = (await api.session.inbox.list({ sessionID: args.parentSessionID })).find(item => item.id === messageID)
       if (queued?.delivery === "steer") return { status: "admitted" }
@@ -197,6 +198,22 @@ export function createNativeSessionRuntime(input: {
       resume: task.parentSessionID === task.rootSessionID,
     })
     return { status: "admitted" }
+  }
+
+  async function nativeChildResultDelivered(api: NativeV2Client, parentSessionID: string, task: NativeTask): Promise<boolean> {
+    if (!task.sessionID || task.state !== "succeeded") return false
+    try {
+      const messages = await api.session.context({ sessionID: parentSessionID })
+      return messages.some((message) => message.type === "synthetic" &&
+        message.metadata?.childID === task.sessionID &&
+        message.metadata?.state === "completed" &&
+        message.text.startsWith('<background-result kind="subagent" ') &&
+        message.text.includes(`sessionID="${task.sessionID}"`) &&
+        message.text.includes('state="completed"') &&
+        message.text.includes(`description="momo task ${task.id}"`))
+    } catch (_error) {
+      return false
+    }
   }
 
   async function inspectDelivery(args: { parentSessionID: string; messageID: string }): Promise<"missing" | "admitted" | "delivered"> {
