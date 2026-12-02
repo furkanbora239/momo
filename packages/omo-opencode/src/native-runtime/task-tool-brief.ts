@@ -4,12 +4,18 @@ import { compactTask } from "./task-tool-output"
 
 export function nextTaskActions(task: Pick<NativeTask, "id" | "rootTaskID" | "state" | "kind" | "parentSessionID" | "rootSessionID" | "questionEscalated" | "objective">, callerSessionID?: string): readonly string[] {
   const ownsObjective = task.id === task.rootTaskID && task.rootSessionID === callerSessionID && task.objective !== undefined
+  const objectiveActions = () => {
+    const criteria = task.objective?.criteria ?? []
+    if (task.objective?.phase === "accepted") return ["objective", "result"]
+    if (criteria.every((criterion) => criterion.verdict === "accepted" && criterion.evidence?.length)) return ["accept"]
+    return ["objective", ...(criteria.some((criterion) => criterion.verdict === "revision_needed") ? ["revise"] : []), "judge", "result"]
+  }
   switch (task.state) {
     case "awaiting_selection": return callerSessionID === task.parentSessionID ? ["candidates", "select"] : ["candidates"]
     case "waiting_question": return task.kind === "task" && (callerSessionID === task.parentSessionID || task.questionEscalated && callerSessionID === task.rootSessionID) ? ["detail", "answer"] : ["detail"]
     case "interrupted": return task.kind === "task" ? ["detail", "resume", "cancel"] : ["detail"]
-    case "succeeded": return ownsObjective && task.objective?.phase !== "accepted" ? task.objective?.phase === "revision_needed" ? ["objective", "revise", "judge"] : task.objective?.phase === "blocked" ? ["objective", "judge"] : task.objective?.criteria.every((criterion) => criterion.verdict === "accepted" && criterion.evidence?.length) ? ["accept"] : ["objective", "result", "judge"] : ["result"]
-    case "failed": case "cancelled": return ownsObjective ? ["objective", "judge", "result"] : ["detail", "result"]
+    case "succeeded": return ownsObjective ? objectiveActions() : ["result"]
+    case "failed": case "cancelled": return ownsObjective ? objectiveActions() : ["detail", "result"]
     default: return task.kind === "task" ? ["await_notification", "wait", "cancel"] : ["await_notification", "wait"]
   }
 }

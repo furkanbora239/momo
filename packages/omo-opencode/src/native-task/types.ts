@@ -1,5 +1,5 @@
 export type NativeTaskKind = "task" | "consultation"
-export type NativeObjectiveCriterion = { id: string; text: string; verdict: "pending" | "accepted" | "revision_needed" | "blocked"; evidenceTaskID?: string; evidence?: string[]; deficiencies?: string[] }
+export type NativeObjectiveCriterion = { id: string; text: string; verdict: "pending" | "accepted" | "revision_needed" | "blocked"; evidenceTaskID?: string; reviewOwnerTaskID?: string; evidence?: string[]; deficiencies?: string[] }
 export type NativeObjective = { text: string; criteria: NativeObjectiveCriterion[]; constraints: string[]; options: string[]; phase: "active" | "revision_needed" | "blocked" | "accepted" }
 export type NativeObjectiveContext = { text: string; criteria: { id: string; text: string }[]; constraints: string[]; options: string[] }
 export type NativeTaskState =
@@ -114,8 +114,10 @@ export type NativeTask = {
   revisionOfTaskID?: string
   revisionEvidenceTaskID?: string
   revisionKey?: string
+  revisionSequence?: number
   criterionIDs?: string[]
   userTurnID?: string
+  createRequestFingerprint?: string
   objectiveSource?: "user_turn" | "assignment"
   parentTaskID?: string
   rootSessionID: string

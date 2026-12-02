@@ -54,7 +54,7 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
   async function reconcile(): Promise<void> {
     for (const entry of await deps.options.repository.list()) await deps.controls.reconcileBatches(entry.id)
     for (const stored of await deps.options.repository.list()) {
-      if (stored.parentTaskID !== undefined) await deps.linkToParent(stored)
+      if (stored.parentTaskID !== undefined && stored.revisionKey === undefined) await deps.linkToParent(stored)
       if (stored.state === "queued" && stored.routeStatus === "pending") {
         await deps.withTaskLock(stored.id, async () => {
           const current = await deps.get(stored.id)

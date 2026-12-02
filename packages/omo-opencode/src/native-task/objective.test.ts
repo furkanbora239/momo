@@ -43,6 +43,7 @@ describe("native objective verdicts", () => {
     expect(revised.topology).toBe("department")
     expect(revised.sourceDecisionID).toBe(task.decisionId)
     expect(revised.revisionOfTaskID).toBe(task.id)
+    expect(revised.revisionSequence).toBe(1)
     expect(revised.objectiveContext?.constraints).toEqual(["Keep API stable"])
     expect(h.runtime.starts.find((item) => item.taskID === revised.id)?.prompt).toContain("Inherited constraints:\nKeep API stable")
     const restarted = createNativeTaskEngine({ repository: h.repository, router: h.router, runtime: h.runtime })
@@ -55,6 +56,7 @@ describe("native objective verdicts", () => {
     await h.engine.judge(task.id, "root", "ui", "accepted", revised.id, ["New UI state verified"], [])
     expect((await h.engine.accept(task.id, "root")).objective?.phase).toBe("accepted")
     expect((await h.engine.revise(input)).id).toBe(revised.id)
+    expect(h.router.routeInputs).toHaveLength(2)
   })
 
   test("#given unknown or blocked criteria #when accepting #then the objective stays open", async () => {
@@ -66,6 +68,8 @@ describe("native objective verdicts", () => {
     await h.engine.judge(task.id, "root", "b", "blocked", task.id, [], ["Missing API access"])
     expect((await h.engine.status(task.id, "root")).objective?.phase).toBe("blocked")
     await expect(h.engine.accept(task.id, "root")).rejects.toThrow("Every objective criterion")
+    await h.engine.judge(task.id, "root", "a", "revision_needed", task.id, [], ["Measured value is incomplete"])
+    expect(nextTaskActions(await h.engine.status(task.id, "root"), "root")).toContain("revise")
     await expect(h.engine.judge(task.id, "other-session", "a", "accepted", task.id, ["fake"], [])).rejects.toThrow("root session")
   })
 
@@ -104,6 +108,41 @@ describe("native objective verdicts", () => {
     expect(h.router.routeInputs[1]?.revisionOfTaskID).toBeUndefined()
   })
 
+  test("#given competing revision keys #when the first is active #then only one route is charged", async () => {
+    const h = fixture()
+    h.router.routeResult = (input) => ({ kind: "selected", decisionId: input.decisionId ?? "decision", role: "executor", model: { providerID: "test", id: "model" } })
+    const root = await h.engine.create({ prompt: "Build feature", callerSessionID: "root" })
+    await succeed(h, root.id)
+    await h.engine.judge(root.id, "root", "completion", "revision_needed", root.id, [], ["Missing check"])
+    const base = { rootTaskID: root.id, callerSessionID: "root", sourceTaskID: root.id, criterionIDs: ["completion"], prompt: "Add check" }
+    const results = await Promise.allSettled([h.engine.revise({ ...base, revisionKey: "r1" }), h.engine.revise({ ...base, revisionKey: "r2" })])
+    expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1)
+    expect(results.filter((item) => item.status === "rejected")).toHaveLength(1)
+    expect(h.router.routeInputs).toHaveLength(2)
+    const first = (results.find((item) => item.status === "fulfilled") as PromiseFulfilledResult<Awaited<ReturnType<typeof h.engine.revise>>>).value
+    await succeed(h, first.id)
+    await expect(h.engine.revise({ ...base, revisionKey: "r3" })).rejects.toThrow("Review revision")
+    expect(h.router.routeInputs).toHaveLength(2)
+    await h.engine.judge(root.id, "root", "completion", "revision_needed", first.id, [], ["Another check missing"])
+    const second = await h.engine.revise({ ...base, sourceTaskID: first.id, revisionKey: "r3", prompt: "Add another check" })
+    expect(second.revisionSequence).toBe(2)
+    expect(h.router.routeInputs).toHaveLength(3)
+  })
+
+  test("#given restart #when reconciling revision #then old terminal owner keeps its original child list", async () => {
+    const h = fixture()
+    h.router.routeResult = (input) => ({ kind: "selected", decisionId: input.decisionId ?? "decision", role: "executor", model: { providerID: "test", id: "model" } })
+    const root = await h.engine.create({ prompt: "Build", callerSessionID: "root" })
+    await succeed(h, root.id)
+    await h.engine.judge(root.id, "root", "completion", "revision_needed", root.id, [], ["Missing work"])
+    const revision = await h.engine.revise({ rootTaskID: root.id, callerSessionID: "root", sourceTaskID: root.id, revisionKey: "r1", criterionIDs: ["completion"], prompt: "Finish" })
+    const childrenBefore = (await h.repository.get(root.id))?.childTaskIDs
+    const restarted = createNativeTaskEngine({ repository: h.repository, router: h.router, runtime: h.runtime })
+    await restarted.reconcile()
+    expect((await h.repository.get(root.id))?.childTaskIDs).toEqual(childrenBefore)
+    expect((await h.repository.get(revision.id))?.parentTaskID).toBe(root.id)
+  })
+
   test("#given two narrow creates in one user turn #when routing #then the full user objective remains canonical", async () => {
     const h = fixture()
     const turn = { id: "user-message-1", text: "Build a complete checkout flow with tax, accessibility and receipts" }
@@ -113,10 +152,11 @@ describe("native objective verdicts", () => {
     expect(first.objective?.text).toBe(turn.text)
     expect(first.objective?.criteria).toEqual([{ id: "original_goal", text: turn.text, verdict: "pending" }])
     expect(h.router.routeInputs[0]?.prompt).toContain(turn.text)
-    expect((await h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn })).id).toBe(first.id)
+    expect((await h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn, acceptance: "Pilot runs" })).id).toBe(first.id)
+    await expect(h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn, acceptance: "Pilot passes all checks" })).rejects.toThrow("changed assignment or criteria")
     await expect(h.engine.create({ prompt: "Add receipts only", callerSessionID: "root", userTurn: turn })).rejects.toThrow(`objective task ${first.id}`)
     expect((await h.repository.list()).filter((task) => task.rootSessionID === "root")).toHaveLength(1)
-    const concurrent = await Promise.all([h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn }), h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn })])
+    const concurrent = await Promise.all([h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn, acceptance: "Pilot runs" }), h.engine.create({ prompt: "Run a quick checkout pilot", callerSessionID: "root", userTurn: turn, acceptance: "Pilot runs" })])
     expect(concurrent.map((item) => item.id)).toEqual([first.id, first.id])
   })
 

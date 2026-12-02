@@ -1,4 +1,5 @@
 import { createNativeTaskID } from "./id"
+import { createHash } from "node:crypto"
 import { applyRoute, assertCanCreate, hasCapacity, routeInput, sameModel } from "./guards"
 import type {
   NativeTask,
@@ -29,6 +30,7 @@ export type NativeTaskCreateInput = {
   criterionIDs?: string[]
   userTurn?: { id: string; text: string }
   revisionEvidenceTaskID?: string
+  revisionSequence?: number
 }
 
 export type NativeTaskResearchInput = {
@@ -52,6 +54,10 @@ function objectiveCapsule(objective: NativeObjective): NativeObjectiveContext {
   }
 }
 
+function createRequestFingerprint(input: NativeTaskCreateInput): string {
+  return createHash("sha256").update(JSON.stringify({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: input.userTurn })).digest("hex")
+}
+
 export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   const now = options.now ?? Date.now
   const maxConcurrent = options.maxConcurrent === undefined ? Number.POSITIVE_INFINITY : (options.maxConcurrent === 0 ? Number.POSITIVE_INFINITY : Math.max(1, options.maxConcurrent))
@@ -71,14 +77,38 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     return task
   }
 
+  async function belongsTo(task: NativeTask, ancestorID: string): Promise<boolean> {
+    let cursor: NativeTask | undefined = task
+    while (cursor) {
+      if (cursor.id === ancestorID) return true
+      cursor = cursor.parentTaskID ? await options.repository.get(cursor.parentTaskID) : undefined
+    }
+    return false
+  }
+
+  async function responsibleOwner(task: NativeTask): Promise<NativeTask> {
+    let cursor = task
+    while (cursor.parentTaskID && cursor.role !== "planner" && cursor.role !== "executor" && cursor.role !== "reviewer") {
+      const parent = await options.repository.get(cursor.parentTaskID)
+      if (!parent) break
+      cursor = parent
+    }
+    return cursor.role === "planner" || cursor.role === "executor" || cursor.role === "reviewer" ? cursor : task
+  }
+
+  function latestRevision(tasks: NativeTask[], rootID: string, criterionID: string): NativeTask | undefined {
+    const revisions = tasks.filter((task) => task.rootTaskID === rootID && task.revisionKey && task.criterionIDs?.includes(criterionID))
+    return revisions.reduce<NativeTask | undefined>((latest, task) => !latest || (task.revisionSequence ?? 0) >= (latest.revisionSequence ?? 0) ? task : latest, undefined)
+  }
+
   async function create(input: NativeTaskCreateInput): Promise<NativeTask> {
     if (input.revisionOfTaskID !== undefined || input.revisionEvidenceTaskID !== undefined || input.revisionKey !== undefined) throw new Error("Use revise to create revision work")
     if (input.kind !== "consultation" && input.userTurn) {
       return withTaskLock(`turn:${input.callerSessionID}:${input.userTurn.id}`, async () => {
         const previous = (await options.repository.list()).find((task) => task.parentSessionID === input.callerSessionID && task.userTurnID === input.userTurn?.id && task.id === task.rootTaskID && !task.maintenance)
         if (previous) {
-          if (previous.prompt === input.prompt) return previous
-          throw new Error(`This user turn already has objective task ${previous.id}. The new assignment was not started; inspect the objective and use judge/revise for follow-up work.`)
+          if (previous.createRequestFingerprint === createRequestFingerprint(input)) return previous
+          throw new Error(`This user turn already has objective task ${previous.id}. The changed assignment or criteria were not started; inspect the objective and use judge/revise for follow-up work.`)
         }
         return createTask(input)
       })
@@ -96,19 +126,19 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       const source = evidenceTaskID ? await get(evidenceTaskID) : undefined
       if (verdict === "accepted" && (!source || source.state !== "succeeded")) throw new Error("Acceptance requires a successful evidence task")
       if (source && (source.rootTaskID !== root.id || source.kind !== "task" || source.maintenance || source.criterionIDs && !source.criterionIDs.includes(criterionID))) throw new Error("Evidence task is outside this criterion's objective lineage")
-      if (verdict === "accepted") {
-        const latest = (await options.repository.list()).filter((task) => task.rootTaskID === root.id && task.revisionKey && task.criterionIDs?.includes(criterionID)).sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))[0]
+      if (verdict !== "blocked") {
+        const latest = latestRevision(await options.repository.list(), root.id, criterionID)
         if (latest) {
-          if (latest.state !== "succeeded") throw new Error("Latest revision must succeed before criterion acceptance")
-          let cursor: NativeTask | undefined = source
-          while (cursor && cursor.id !== latest.id && cursor.parentTaskID) cursor = await options.repository.get(cursor.parentTaskID)
-          if (cursor?.id !== latest.id) throw new Error("Evidence must come from the latest revision lineage")
+          if (!isTerminal(latest.state)) throw new Error("Latest revision must finish before another verdict")
+          if (verdict === "accepted" && latest.state !== "succeeded") throw new Error("Latest revision must succeed before criterion acceptance")
+          if (!source || !await belongsTo(source, latest.id)) throw new Error("Evidence must come from the latest revision lineage")
         }
       }
       if (verdict === "accepted" && evidence.length === 0) throw new Error("Acceptance requires explicit evidence")
       if (verdict !== "accepted" && deficiencies.length === 0) throw new Error("Unaccepted criteria require a deficiency")
       criterion.verdict = verdict
       criterion.evidenceTaskID = evidenceTaskID
+      criterion.reviewOwnerTaskID = source ? (await responsibleOwner(source)).id : undefined
       criterion.evidence = evidence
       criterion.deficiencies = deficiencies
       root.objective.phase = root.objective.criteria.some((item) => item.verdict === "blocked") ? "blocked" : root.objective.criteria.some((item) => item.verdict === "revision_needed") ? "revision_needed" : "active"
@@ -144,17 +174,27 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     }
     if (root.objective.phase === "accepted") throw new Error("Accepted objectives cannot be revised")
     const source = await get(input.sourceTaskID)
-    if (source.rootTaskID !== root.id || source.kind !== "task" || !isTerminal(source.state) || source.maintenance) throw new Error("Revision source must be a completed task in this objective")
+    if (source.rootTaskID !== root.id || source.kind !== "task" || !isTerminal(source.state) || source.maintenance || source.criterionIDs && input.criterionIDs.some((id) => !source.criterionIDs?.includes(id))) throw new Error("Revision source must be a completed task covering these criteria")
     if (!input.criterionIDs.length || input.criterionIDs.some((id) => !root.objective?.criteria.some((item) => item.id === id && item.verdict === "revision_needed"))) throw new Error("Revision requires criteria marked revision_needed")
     const prior = (await options.repository.list()).filter((task) => task.rootTaskID === root.id && task.revisionKey !== undefined)
     if (input.criterionIDs.some((id) => prior.filter((task) => task.criterionIDs?.includes(id)).length >= 3)) throw new Error("Revision limit reached for an objective criterion; report the remaining deficiency or blocker")
-    const owner = source.role === "planner" || source.role === "executor" || source.role === "reviewer" ? source : source.parentTaskID ? await get(source.parentTaskID) : source
+    const owner = await responsibleOwner(source)
+    for (const id of input.criterionIDs) {
+      const criterion = root.objective.criteria.find((item) => item.id === id)
+      if (criterion?.evidenceTaskID !== source.id || criterion.reviewOwnerTaskID !== owner.id || !criterion.deficiencies?.length) throw new Error("Revision must match the reviewed deficient source and responsible owner")
+      const latest = latestRevision(prior, root.id, id)
+      if (latest) {
+        if (!isTerminal(latest.state)) throw new Error(`Revision ${latest.id} is still active for criterion ${id}`)
+        if (!await belongsTo(source, latest.id)) throw new Error(`Review revision ${latest.id} before buying another attempt for criterion ${id}`)
+      }
+    }
+    const revisionSequence = prior.reduce((max, task) => Math.max(max, task.revisionSequence ?? 0), 0) + 1
     if (owner.role === "worker" || owner.role === "explore" || owner.role === "librarian" || owner.role === "research") {
-      return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, criterionIDs: input.criterionIDs, topology: "direct" })
+      return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, revisionSequence, criterionIDs: input.criterionIDs, topology: "direct" })
     }
     if (owner.role !== "planner" && owner.role !== "executor" && owner.role !== "reviewer") throw new Error("No responsible role owns this revision")
     if (!owner.decisionId) throw new Error("Responsible department has no durable routing decision")
-    return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionOfTaskID: owner.id, revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, criterionIDs: input.criterionIDs, topology: "department" }, undefined, owner.decisionId)
+    return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionOfTaskID: owner.id, revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, revisionSequence, criterionIDs: input.criterionIDs, topology: "department" }, undefined, owner.decisionId)
   }
 
   async function createResearch(input: NativeTaskResearchInput): Promise<NativeTask> {
@@ -208,9 +248,11 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       ...(objective ? { objective, objectiveContext: objectiveCapsule(objective) } : objectiveRoot?.objective ? { objectiveContext: objectiveCapsule(objectiveRoot.objective) } : {}),
       ...(input.topology !== undefined ? { topology: input.topology } : {}),
       ...(input.revisionOfTaskID ? { revisionOfTaskID: input.revisionOfTaskID } : {}),
-      ...(input.revisionKey ? { revisionKey: input.revisionKey, criterionIDs: input.criterionIDs } : {}),
+      ...(input.revisionKey ? { revisionKey: input.revisionKey, revisionSequence: input.revisionSequence } : {}),
+      ...(kind === "task" ? { criterionIDs: input.criterionIDs ?? parent?.criterionIDs ?? revisionSource?.criterionIDs ?? objective?.criteria.map((item) => item.id) } : {}),
       ...(input.revisionEvidenceTaskID ? { revisionEvidenceTaskID: input.revisionEvidenceTaskID } : {}),
       ...(input.userTurn ? { userTurnID: input.userTurn.id, objectiveSource: "user_turn" as const } : objective ? { objectiveSource: "assignment" as const } : {}),
+      ...(input.userTurn ? { createRequestFingerprint: createRequestFingerprint(input) } : {}),
       rootSessionID: caller.rootSessionID,
       parentSessionID: input.callerSessionID,
       kind,
