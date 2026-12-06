@@ -2,8 +2,8 @@
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
-import { Database } from "bun:sqlite"
 import { z } from "zod"
+import { withSqliteWriteLock } from "../shared/bun-sqlite-shim"
 
 const maxManifestBytes = 8 * 1024
 const maxSnapshotBytes = 8 * 1024 * 1024
@@ -145,11 +145,9 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
     mkdirSync(dirname(options.cachePath), { recursive: true, mode: 0o700 })
     // SQLite supplies an OS-owned crash-releasing lock; the public JSON cache
     // remains a bounded atomic file. No network or awaits inside the lock.
-    const lock = new Database(`${options.cachePath}.lock.sqlite`, { create: true })
     const temporary = `${options.cachePath}.${randomUUID()}.tmp`
     try {
-      lock.exec("PRAGMA busy_timeout = 1000")
-      lock.transaction(() => {
+      withSqliteWriteLock(`${options.cachePath}.lock.sqlite`, () => {
         const disk = loadDisk()
         const at = Date.parse(value.manifest.asOf)
         if (disk && (Date.parse(disk.manifest.asOf) > at ||
@@ -160,9 +158,8 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
         renameSync(temporary, options.cachePath)
         cache = value
         diskStamp = undefined
-      }).immediate()
+      })
     } finally {
-      lock.close()
       rmSync(temporary, { force: true })
     }
   }
