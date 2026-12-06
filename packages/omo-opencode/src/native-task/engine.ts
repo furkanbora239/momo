@@ -347,6 +347,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
           save,
           now,
           onAllocated: task => recordDispatch(task, true),
+          requireDispatchReceipt: options.router.recordDispatch !== undefined,
           revalidateSelected: options.router.revalidateSelected,
           onResume: controls.resumeExecution,
           consumeInPlaceLease: (taskID) => inPlaceLeases.delete(taskID),
@@ -509,21 +510,28 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
 
   async function recordDispatch(task: NativeTask, launch = false): Promise<void> {
     if (task.dispatchStatus === "recorded" || task.decisionId === undefined || task.sessionID === undefined || task.role === undefined || task.model === undefined) return
-    task.dispatchStatus = "pending"
+    const requiresReceipt = task.dispatchStatus === "launch_pending"
+    if (requiresReceipt && options.router.recordDispatch === undefined) return
+    if (!requiresReceipt) task.dispatchStatus = "pending"
     await save(task)
     try {
       await options.router.recordDispatch?.(task.decisionId, { taskId: task.id, sessionId: task.sessionID, role: task.role, model: task.model }, task.parentSessionID)
       task.dispatchStatus = "recorded"
+      task.dispatchError = undefined
       await save(task)
     } catch (error) {
       task.dispatchError = errorText(error)
+      if (requiresReceipt) {
+        task.dispatchStatus = "launch_pending"
+        throw error
+      }
       await save(task)
       if (launch && error instanceof NativeAssessedTransportError) throw error
     }
   }
 
   async function recordOutcome(task: NativeTask, state = task.state): Promise<void> {
-    if (task.state === "cancelled" || task.outcomeStatus === "recorded" || task.decisionId === undefined || task.role === undefined || task.model === undefined || !isTerminal(state)) return
+    if (task.state === "cancelled" || task.dispatchStatus === "launch_denied" || task.outcomeStatus === "recorded" || task.decisionId === undefined || task.role === undefined || task.model === undefined || !isTerminal(state)) return
     if (task.sessionID !== undefined) {
       try {
         const inspection = await options.runtime.inspect(task.sessionID)
@@ -559,7 +567,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   }
 
   async function retryRouterRecords(task: NativeTask): Promise<void> {
-    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && task.dispatchStatus !== "recorded") await recordDispatch(task)
+    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && (task.dispatchStatus === undefined || task.dispatchStatus === "pending")) await recordDispatch(task)
     if (isTerminal(task.state) && task.outcomeStatus !== "recorded") await recordOutcome(task)
   }
 

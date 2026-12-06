@@ -52,12 +52,23 @@ function setup() {
     removeAlternate() { alternateAvailable = false },
     advanceDuringOriginalSelection(ms: number) { originalSelection = () => { now += ms } },
     advanceDuringReplacementDispatch(ms: number) { dispatch = id => { if (id === "decision-b") now += ms } },
+    rejectReplacementDispatch() { dispatch = id => { if (id === "decision-b") throw new Error("replacement ledger rejected write") } },
     inspectWith(value: typeof inspection) { inspection = value },
     advanceClock(ms: number) { now += ms },
   }
 }
 
 const failedEvent: NativeTaskEvent = { type: "execution.failed", sessionID: "session-a", id: "reject-a", sequence: 7, error: rejection }
+
+test("the replacement guard refuses a second launch without a recorded dispatch", async () => {
+  const h = setup()
+  const task = await h.engine.create({ callerSessionID: "root", prompt: "Read the fixture" })
+  h.rejectReplacementDispatch()
+  await h.engine.onEvent(failedEvent)
+  expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", dispatchError: "replacement ledger rejected write",
+    error: expect.stringContaining("Replacement dispatch could not be recorded") })
+  expect(h.calls).toEqual(["session-a"])
+})
 
 test("recovery switches one durable task to a new worker session and drops late old-session events", async () => {
   const h = setup()

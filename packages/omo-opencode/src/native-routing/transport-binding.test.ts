@@ -1,14 +1,21 @@
 import { expect, test } from "bun:test"
-import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import type { ModelInfo, ProviderInfo, SessionInfo } from "@opencode/client"
+import { chmod, mkdir, mkdtemp, rename, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createNativeCatalogAdapter, type NativeCatalogContext } from "../native-catalog"
 import type { NativeSharedCatalogReading } from "../native-catalog/shared-snapshot"
 import { nativeRuntimeBinding } from "../native-catalog/runtime-transport"
 import { createNativeTaskEngine } from "../native-task/engine"
+import { createFileNativeTaskRepository } from "../native-task/file-repository"
 import { FakeNativeTaskRuntime, MemoryNativeTaskRepository } from "../native-task/testing"
+import { createNativeSessionRuntime } from "../native-runtime/session-runtime"
+import type { NativeV2Client } from "../native-runtime/v2-service-client"
 import { NativeAssessedTransportError, transportChanged, transportUnavailable } from "./assessed-transport"
 import { createNativeJevBackend } from "./jev-adapter"
 import type { JevQuestionSet } from "@oh-my-opencode/decision-core"
 import { wireChoice, wireRows } from "./jev-test-wire"
+import { createJsonlNativeRouterStore } from "./jsonl-store"
 import { parseNativeLedgerRecord } from "./ledger-validation"
 import { createNativeRouter } from "./router"
 import type { NativeDecisionRecord, NativeLedgerRecord, NativeRouteInput } from "./types"
@@ -23,7 +30,7 @@ const model = { ...alias, name: "Fixture alias", modelID: "release-1", canonical
   cost: [{ input: 1, output: 2 }], limit: { context: 1000 } } satisfies ModelInfo
 const spare = { ...model, id: "backup", modelID: "release-2", canonical: "openai/release-2" }
 
-function fixture() {
+function fixture(ledgerPath?: string) {
   const stages: string[] = []
   const records: NativeLedgerRecord[] = []
   let current: ModelInfo = model
@@ -31,6 +38,7 @@ function fixture() {
   let allowed = true
   let revision = "a".repeat(64)
   let changeAt: ((stage: string) => void) | undefined
+  const ledger = ledgerPath === undefined ? undefined : createJsonlNativeRouterStore(ledgerPath)
   const catalog = createNativeCatalogAdapter({
     context: {
       provider: { list: async () => ({ data: [currentProvider] }) },
@@ -54,7 +62,10 @@ function fixture() {
   const deps = {
     ...catalog, pool: { isAllowed: (ref: { id: string }) => allowed || ref.id !== alias.id },
     config: { disableCatalogResearch: true },
-    store: { load: async () => [...records], append: async (record: NativeLedgerRecord) => { records.push(structuredClone(record)) },
+    store: { load: async () => ledger ? ledger.load() : [...records], append: async (record: NativeLedgerRecord) => {
+      await ledger?.append(record)
+      records.push(structuredClone(record))
+    },
       exportLines: async () => records.map(row => JSON.stringify(row)) },
     jev: createNativeJevBackend({ session: "fixture", getApiKey: () => "never-persist-jev-token", maxAttempts: 1,
       async postJson(_url, _headers, body) {
@@ -264,3 +275,128 @@ test("historical Jev selections and future digest versions decode but do not aut
     expect(f.stages).toHaveLength(3)
   }
 })
+
+test.each(["context", "capability", "ledger", "post-receipt context", "post-receipt capability", "manager", "caller"] as const)(
+  "native create and V2 prompt admission: %s", async scenario => {
+    const directory = await mkdtemp(join(tmpdir(), "native-launch-"))
+    try {
+      const ledgerPath = join(directory, "routing.jsonl")
+      const taskPath = join(directory, "tasks.json")
+      const f = fixture(ledgerPath)
+      const repository = createFileNativeTaskRepository(taskPath)
+      const capable = { ...model.capabilities, input: ["text", "image"] } satisfies ModelInfo["capabilities"]
+      f.changeModel({ capabilities: capable })
+      const originalBinding = await f.catalog.catalog.readTransport(alias)
+      expect(originalBinding).toMatch(/^v1:[a-f0-9]{64}$/)
+      const forceLedgerRejection = process.platform === "win32" || process.getuid?.() === 0
+      const loseContext = () => f.changeModel({ limit: { context: 500 } })
+      const loseCapability = () => f.changeModel({ capabilities: model.capabilities })
+      if (scenario === "caller") f.onStage(stage => { if (stage === "modelAdequacy") f.changeModel({ modelID: "release-3" }) })
+      const root: SessionInfo = {
+        id: "root", projectID: "fixture", agent: "momo-orchestrator", model: alias,
+        location: { directory }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 1, updated: 1 },
+      }
+      const sessions = new Map([[root.id, root]])
+      const prompts: string[] = []
+      let allocations = 0
+      let starts = 0
+      const client = { session: {
+        get: async ({ sessionID }: { sessionID: string }) => {
+          const session = sessions.get(sessionID)
+          if (!session) throw Object.assign(new Error("Session not found"), { status: 404 })
+          return session
+        },
+        create: async (args: Pick<SessionInfo, "id" | "parentID" | "agent" | "model" | "metadata">) => {
+          const session = { ...root, ...args }
+          sessions.set(session.id, session)
+          allocations++
+          if (scenario === "context") loseContext()
+          if (scenario === "capability") loseCapability()
+          if (scenario === "ledger") {
+            // Fail the real ledger's next write, not the separate task store.
+            if (forceLedgerRejection) {
+              await rename(ledgerPath, `${ledgerPath}.saved`)
+              await mkdir(ledgerPath)
+            } else {
+              await chmod(ledgerPath, 0o400)
+            }
+          }
+          return session
+        },
+        prompt: async ({ sessionID }: { sessionID: string }) => {
+          const saved = (await repository.list()).find(task => task.sessionID === sessionID)
+          expect(saved?.dispatchStatus).toBe("recorded")
+          expect(f.latest().selected).toMatchObject({ taskId: saved?.id, sessionId: sessionID })
+          prompts.push(sessionID)
+        },
+        context: async () => [],
+        active: async () => ({}),
+        message: { get: async () => { throw Object.assign(new Error("Message not found"), { status: 404 }) } },
+        inbox: { list: async () => [] },
+        synthetic: async () => ({}),
+      } } as unknown as NativeV2Client
+      const runtime = createNativeSessionRuntime({
+        client, repository,
+        resolveOwnedRole: session => session.agent === "momo-orchestrator" ? "orchestrator" : session.agent === "momo-worker" ? "worker" : undefined,
+        resolveOwnedAgentID: role => `momo-${role}`,
+        isRegisteredOwnedAgent: async id => id === "momo-orchestrator" || id === "momo-worker",
+        verifySessionOwner: async session => { expect(sessions.get(session.id)).toBe(session) },
+        beforeModelRequest: async session => {
+          if (session.id !== root.id && scenario === "post-receipt context") loseContext()
+          if (session.id !== root.id && scenario === "post-receipt capability") loseCapability()
+        },
+        beforeTaskTransport: async (task, assigned, initialPrompt) => {
+          expect(initialPrompt).toBe(true)
+          expect(task.dispatchStatus).toBe("recorded")
+          await f.router.assertExecutionTransport(task.decisionId!, task.parentSessionID, assigned, task.role,
+            { taskId: task.id, sessionId: task.sessionID! })
+        },
+      })
+      const start = runtime.start
+      runtime.start = async args => { starts++; await start(args) }
+      const router = { ...f.router, route: (input: NativeRouteInput) => f.router.route({
+        ...input, requiredContextLength: 900, requiredCapabilities: ["vision"],
+      }) }
+      const engine = createNativeTaskEngine({ repository, router, runtime })
+      let task = await engine.create({ callerSessionID: root.id, prompt: "Inspect the provided image", topology: "direct" })
+      if (scenario === "caller") {
+        expect(task.state).toBe("awaiting_selection")
+        expect(allocations).toBe(0)
+        task = await engine.select(task.id, root.id, alias, "worker")
+      }
+      expect(allocations).toBe(1)
+      if (scenario === "manager" || scenario === "caller") {
+        expect(task).toMatchObject({ state: "running", dispatchStatus: "recorded", model: alias })
+        expect(f.latest().selected?.by).toBe(scenario === "manager" ? "jev" : "caller")
+        // Prompt requests are issued asynchronously by the real runtime.
+        await new Promise(resolve => setImmediate(resolve))
+        expect(starts).toBe(1)
+        expect(prompts).toEqual([task.sessionID!])
+      } else {
+        const postReceipt = scenario.startsWith("post-receipt")
+        expect(await f.catalog.catalog.readTransport(alias)).toBe(originalBinding)
+        expect(task.state).toBe("failed")
+        expect(task.error).toContain(scenario === "ledger" ? forceLedgerRejection ? "EISDIR" : "EACCES" : "selected candidate is no longer available")
+        expect(task.dispatchStatus).toBe(postReceipt ? "recorded" : "launch_denied")
+        if (!postReceipt) expect(f.latest().selected?.sessionId).toBeUndefined()
+        if (scenario === "ledger") {
+          if (forceLedgerRejection) {
+            await rm(ledgerPath, { recursive: true })
+            await rename(`${ledgerPath}.saved`, ledgerPath)
+          } else {
+            await chmod(ledgerPath, 0o600)
+          }
+        }
+        await engine.checkWatchdogs()
+        await engine.reconcile()
+        expect((await createFileNativeTaskRepository(taskPath).get(task.id))?.state).toBe("failed")
+        if (!postReceipt) expect(f.latest().selected?.sessionId).toBeUndefined()
+        expect(starts).toBe(postReceipt ? 1 : 0)
+        expect(prompts).toEqual([])
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  },
+)

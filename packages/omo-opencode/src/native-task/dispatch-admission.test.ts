@@ -47,3 +47,22 @@ test.each(["root", "foreground"] as const)("maintenance rechecks %s activity aft
   expect(task.sessionID).toBeUndefined()
   expect(h.runtime.starts).toHaveLength(0)
 })
+
+test("restart cannot backfill a launch receipt and resume a never-admitted initial session", async () => {
+  const h = createHarness()
+  let writes = 0
+  const router = Object.assign(h.router, { recordDispatch: async () => { writes++ } })
+  const options = { repository: h.repository, runtime: h.runtime, router }
+  const engine = createNativeTaskEngine(options)
+  const task = await engine.create({ callerSessionID: "root", prompt: "work" })
+  // Reconstruct the durable state at a crash after allocation but before dispatch.
+  await h.repository.save({ ...task, dispatchStatus: "launch_pending" })
+  h.runtime.starts.length = 0
+  writes = 0
+  const restarted = createNativeTaskEngine(options)
+  await restarted.reconcile()
+  expect(await restarted.status(task.id, "root")).toMatchObject({ state: "failed", dispatchStatus: "launch_denied" })
+  expect(h.runtime.starts).toHaveLength(0)
+  expect(h.runtime.resumes).toHaveLength(0)
+  expect(writes).toBe(0)
+})

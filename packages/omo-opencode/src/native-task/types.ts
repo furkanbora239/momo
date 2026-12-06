@@ -131,7 +131,7 @@ export type NativeTask = {
   excludedAdvisors?: readonly NativeModelRef[]
   maintenance?: true
   model?: NativeModelRef
-  dispatchStatus?: "pending" | "recorded"
+  dispatchStatus?: "pending" | "recorded" | "launch_pending" | "launch_denied"
   outcomeStatus?: "pending" | "recorded"
   routeStatus?: "pending" | "routed"
   startedAt?: number

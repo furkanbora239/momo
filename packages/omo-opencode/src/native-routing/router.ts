@@ -513,12 +513,20 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return checkTransport(record.assessedTransport, model, row)
   }
 
-  async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef, role?: NativeRole): Promise<void> {
+  async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef, role?: NativeRole,
+    launch?: { taskId: string; sessionId: string }): Promise<void> {
     await ensureLoaded()
     const record = byDecision.get(decisionId)
     if (!record?.selected || record.request.input.parentSessionID !== callerSessionID ||
         !sameAssignment(record.selected.model, model) || (role !== undefined && record.selected.role !== role) ||
         record.status !== "selected") throw new Error("Native execution does not match the recorded role, model and effort assignment")
+    if (launch !== undefined) {
+      if (record.selected.taskId !== launch.taskId || record.selected.sessionId !== launch.sessionId) {
+        throw new Error("Native launch does not own the recorded dispatch receipt")
+      }
+      await assertDispatchCandidate(record, record.selected.role, model)
+      return
+    }
     const reason = await checkDecisionTransport(record, model)
     if (reason) throw new NativeAssessedTransportError(reason)
   }
@@ -554,6 +562,16 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return origin ? workerReplacementCandidates(origin, live, record.workerReplacementScope) : []
   }
 
+  async function assertDispatchCandidate(record: NativeDecisionRecord, role: NativeRole, model: NativeModelRef): Promise<NativeCandidate> {
+    // Live routing constraints can change without affecting the transport fingerprint.
+    const fresh = eligibleForRecordedDecision(record, await snapshot(record.request.input))
+    const candidate = fresh.find(item => item.role === role && sameModel(item.model, model) && supportsAssignment(item.facts, model))
+    if (!candidate) throw new Error("selected candidate is no longer available")
+    const bindingFailure = await checkDecisionTransport(record, candidate.model, candidate.facts)
+    if (bindingFailure) throw new NativeAssessedTransportError(bindingFailure)
+    return candidate
+  }
+
   async function recordDispatch(decisionId: string, dispatch: NativeDispatchFact, callerSessionID: string): Promise<void> {
     await exclusive(async () => {
       await ensureLoaded()
@@ -565,11 +583,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         if (record.selected.taskId === dispatch.taskId && record.selected.sessionId === dispatch.sessionId) return
         throw new Error("routing decision is already assigned to another task or session")
       }
-      const fresh = eligibleForRecordedDecision(record, await snapshot(record.request.input))
-      const candidate = fresh.find(item => item.role === dispatch.role && sameModel(item.model, dispatch.model) && supportsAssignment(item.facts, dispatch.model))
-      if (!candidate) throw new Error("selected candidate is no longer available")
-      const bindingFailure = await checkDecisionTransport(record, candidate.model, candidate.facts)
-      if (bindingFailure) throw new NativeAssessedTransportError(bindingFailure)
+      const candidate = await assertDispatchCandidate(record, dispatch.role, dispatch.model)
       await setRecord({
         ...record,
         workerPriceCeilingUsd: record.workerReplacementScope === undefined ? workerPriceCeiling(record, candidate) : undefined,

@@ -12,6 +12,7 @@ export async function runNativeTask(
     save: (task: NativeTask) => Promise<NativeTask>
     now: () => number
     onAllocated: (task: NativeTask) => Promise<void>
+    requireDispatchReceipt: boolean
     onResume: (task: NativeTask) => Promise<void>
     consumeInPlaceLease: (taskID: string) => boolean
     revalidateSelected?: NativeTaskRouter["revalidateSelected"]
@@ -51,9 +52,14 @@ export async function runNativeTask(
         ...(task.allocationGeneration !== undefined ? { allocationGeneration: task.allocationGeneration } : {}),
       })
       task.sessionID = session.sessionID
+      // Persist the gate with the allocation. Restart must not treat this
+      // empty, unreceipted session as an ordinary continuation.
+      const requireReceipt = deps.requireDispatchReceipt && task.replacementStart !== "pending"
+      if (requireReceipt) task.dispatchStatus = "launch_pending"
       await deps.save(task)
       if (task.replacementStart !== "pending") {
         await deps.onAllocated(task)
+        if (requireReceipt && task.dispatchStatus !== "recorded") throw new Error("Initial dispatch could not be recorded.")
         await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
         return
       }
@@ -69,10 +75,15 @@ export async function runNativeTask(
       await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task), deadlineAt })
       return
     }
+    if (task.dispatchStatus === "launch_pending") throw new Error("Initial dispatch was not recorded before recovery. Create a new task.")
     await deps.onResume(task)
   } catch (error) {
+    let failure = error
     if (firstLaunch && task.decisionId && task.sessionID && error instanceof NativeAssessedTransportError) {
-      const result = await deps.revalidateSelected?.(task.decisionId, task.parentSessionID, error)
+      const result = await deps.revalidateSelected?.(task.decisionId, task.parentSessionID, error).catch(revalidationError => {
+        failure = revalidationError
+        return undefined
+      })
       if (result?.kind === "awaiting_selection") {
         // No prompt was issued. Preserve task/decision history, but never reuse
         // the old empty session with a different caller-selected assignment.
@@ -89,7 +100,11 @@ export async function runNativeTask(
         return
       }
     }
-    task.error = errorText(error)
+    task.error = errorText(failure)
+    if (task.dispatchStatus === "launch_pending") {
+      task.dispatchStatus = "launch_denied"
+      task.dispatchError = task.error
+    }
     task.workerRetryAt = undefined
     if (task.answerStatus === "pending") task.state = "waiting_question"
     else if (task.parentWakeMessage !== undefined) task.state = "waiting_children"

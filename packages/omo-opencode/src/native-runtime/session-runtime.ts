@@ -29,7 +29,7 @@ export function createNativeSessionRuntime(input: {
   isRegisteredOwnedAgent?: (id: string) => Promise<boolean>
   verifySessionOwner: (session: SessionInfo) => Promise<void>
   beforeModelRequest?: (session: SessionInfo) => Promise<void>
-  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>, initialPrompt: boolean) => Promise<void>
   onParentAnswer?: (taskID: string, questionID: string, answer: unknown, replyingSessionID: string) => Promise<void>
   onEvent?: (event: NativeTaskEvent) => Promise<void>
 }): NativeSessionRuntime {
@@ -117,7 +117,7 @@ export function createNativeSessionRuntime(input: {
     const task = await findTaskBySession(input.repository, args.sessionID)
     const messageID = startMessageID(task.id, task.failedWorkerAttempt !== undefined)
     const api = await client()
-    await admitModelRequest(args.sessionID, task)
+    await admitModelRequest(args.sessionID, task, true)
     if (args.deadlineAt !== undefined && Date.now() >= args.deadlineAt) {
       throw new Error("The provider retry window expired before prompt admission. Check availability before creating another task.")
     }
@@ -394,7 +394,7 @@ export function createNativeSessionRuntime(input: {
     return session
   }
 
-  async function admitModelRequest(sessionID: string, knownTask?: NativeTask): Promise<void> {
+  async function admitModelRequest(sessionID: string, knownTask?: NativeTask, initialPrompt = false): Promise<void> {
     const session = await ownedSession(sessionID)
     await input.beforeModelRequest?.(session)
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
@@ -405,10 +405,10 @@ export function createNativeSessionRuntime(input: {
         (task.role !== undefined && session.agent !== input.resolveOwnedAgentID(task.role))) {
       throw new Error("Native child session no longer matches its durable model assignment")
     }
-    await input.beforeTaskTransport?.(task, session.model)
     if (session.agent === undefined || await input.isRegisteredOwnedAgent?.(session.agent) === false) {
       throw new Error("Native child role is no longer registered as an installed momo agent")
     }
+    await input.beforeTaskTransport?.(task, session.model, initialPrompt)
   }
 
   async function questionIsPending(taskID: string, questionID: string, escalated: boolean): Promise<boolean> {

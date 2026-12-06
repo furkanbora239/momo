@@ -226,7 +226,9 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
           if (isTerminal(current.state)) recoverableTaskIDs.add(current.id)
           return
         }
-        if (current.questionDelivery === "pending" || current.questionEscalationStatus === "pending" || current.childrenWakePending || current.dispatchStatus === "pending" || ((current.state === "succeeded" || current.state === "failed") && current.outcomeStatus !== "recorded")) {
+        const outcomePending = (current.state === "succeeded" || current.state === "failed") &&
+          current.outcomeStatus !== "recorded" && current.dispatchStatus !== "launch_denied"
+        if (current.questionDelivery === "pending" || current.questionEscalationStatus === "pending" || current.childrenWakePending || current.dispatchStatus === "pending" || outcomePending || current.delivery?.status === "pending") {
           recoverableTaskIDs.add(current.id)
         }
         if (current.state === "waiting_question" && !current.questionEscalated && current.questionDeadlineAt !== undefined && current.questionDeadlineAt <= deps.now() && current.question !== undefined) {
