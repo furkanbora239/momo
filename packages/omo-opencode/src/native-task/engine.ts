@@ -1,11 +1,12 @@
 import { createNativeTaskID } from "./id"
 import { createHash } from "node:crypto"
 import { NativeAssessedTransportError } from "../native-routing"
-import { applyRoute, assertCanCreate, hasCapacity, routeInput, sameModel } from "./guards"
+import { applyRoute, assertCanCreate, hasCapacity, releaseUnstartedSession, routeInput, sameModel } from "./guards"
 import type {
   NativeTask,
   NativeTaskEngineOptions,
   NativeTaskKind,
+  NativeTaskRequirements,
   NativeObjective,
   NativeObjectiveContext,
 } from "./types"
@@ -17,7 +18,7 @@ import { createNativeTaskControls } from "./task-controls"
 import { createWorkerContinuity } from "./worker-continuity"
 import { createNativeTaskLifecycle } from "./task-lifecycle"
 
-export type NativeTaskCreateInput = {
+export type NativeTaskCreateInput = NativeTaskRequirements & {
   prompt: string
   scope?: string
   acceptance?: string
@@ -56,7 +57,7 @@ function objectiveCapsule(objective: NativeObjective): NativeObjectiveContext {
 }
 
 function createRequestFingerprint(input: NativeTaskCreateInput): string {
-  return createHash("sha256").update(JSON.stringify({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: input.userTurn })).digest("hex")
+  return createHash("sha256").update(JSON.stringify({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, requiredContextLength: input.requiredContextLength, requiredCapabilities: input.requiredCapabilities, userTurn: input.userTurn })).digest("hex")
 }
 
 export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
@@ -265,6 +266,8 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       decisionId: id,
       state: "queued",
       prompt: input.prompt,
+      requiredContextLength: input.requiredContextLength,
+      requiredCapabilities: input.requiredCapabilities,
       ...(input.scope !== undefined ? { scope: input.scope } : {}),
       ...(input.acceptance !== undefined ? { acceptance: input.acceptance } : {}),
       createdAt: timestamp,
@@ -383,6 +386,12 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
           task.error = "The replacement model is no longer available within the original assignment's price and policy bounds. Review the model pool before creating another task."
           task.result = task.error
           task.delivery = { status: "pending", attempts: 0 }
+          await save(task)
+          return
+        }
+        if (task.sessionID && task.firstPrompt === "ready" && result.kind !== "selected") {
+          releaseUnstartedSession(task)
+          applyRoute(task, result)
           await save(task)
           return
         }
@@ -567,7 +576,9 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   }
 
   async function retryRouterRecords(task: NativeTask): Promise<void> {
-    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && (task.dispatchStatus === undefined || task.dispatchStatus === "pending")) await recordDispatch(task)
+    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && (task.dispatchStatus === undefined || task.dispatchStatus === "pending")) {
+      if (!options.router.recordDispatch || task.failedWorkerAttempt || task.firstPrompt === "submitted" || await options.runtime.hasOriginalPrompt?.(task)) await recordDispatch(task)
+    }
     if (isTerminal(task.state) && task.outcomeStatus !== "recorded") await recordOutcome(task)
   }
 

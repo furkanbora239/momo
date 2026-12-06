@@ -37,7 +37,10 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
       }) : []
       const bytes = Buffer.byteLength(raw)
       assert(bytes <= 16_384)
-      assert(JSON.parse(body.state).brief.prompt.includes(marker))
+      const brief = JSON.parse(body.state).brief
+      assert.equal(brief.prompt.split(marker).length, 2)
+      assert.equal(brief.requiredContextLength, 8000)
+      assert.deepEqual(brief.requiredCapabilities, ["vision"])
       assert(offers.length <= 60 && !raw.includes("offer-62"))
       const selected = stage === "topology" ? "department" : stage === "role" ? "reviewer" : stage === "candidate" ?
         offers.find(row => row.model.id === target)?.id ?? offers[0]!.id : stage === "effort" ?
@@ -61,7 +64,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
     assert.equal(path, "/root/v1/chat/completions")
     if (rootCalled || !body.tools?.length) return contractResponse("root", { text: "Loopback fixture is done." })
     rootCalled = true
-    const assignment = { action: "create", prompt: marker, scope: "isolated fixture", acceptance: "complete the fixture's independent review", view: "brief" }
+    const assignment = { action: "create", prompt: marker, requiredContextLength: 8000, requiredCapabilities: ["vision"], scope: "isolated fixture", acceptance: "complete the fixture's independent review", view: "brief" }
     if (body.tools.some(tool => tool.function?.name === "momo_task")) return contractResponse("root", { tool: { name: "momo_task", arguments: assignment } })
     assert(body.tools.some(tool => tool.function?.name === "execute"))
     return contractResponse("root", { code: `return JSON.parse(await tools.momo_task(${JSON.stringify(assignment)}));` })
@@ -89,7 +92,7 @@ export default{id:'oh-my-openagent',async setup(ctx){
   for(const [providerID,path,ids] of [['qa-root','root',root],['qa-worker','worker',offers],['qa-manager','manager',[]]]) {
    const info={id:providerID,name:providerID,activation:'enabled',package:'@opencode/ai/providers/openai-compatible',settings:{baseURL:loop+'/'+path+'/v1',apiKey:'fixture-only'}};
    const models=ids.map(n=>({id:n==='root'?n:'offer-'+n,modelID:n==='root'?n:'deployment-'+n,
-    providerID,name:n,enabled:true,status:'active',capabilities:{tools:true,input:['text'],output:['text']},
+    providerID,name:n,enabled:true,status:'active',capabilities:{tools:true,input:['text','image'],output:['text']},
     variants:n==='61'?[{id:'deep',body:{reasoning_effort:'low'}},{id:'quick',body:{reasoning_effort:'high'}},{id:'hidden',body:{model:'wrong'}}]:[],
     time:{released:0},cost:[{input:1,output:2,cache:{read:0,write:0}}],limit:{context:32000,output:4096}}));
    editor.add({info,models});

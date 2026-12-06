@@ -32,11 +32,15 @@ describe("native objective verdicts", () => {
   test("#given deficient work #when revised #then a fresh task keeps root lineage and duplicate key returns one task", async () => {
     const h = fixture()
     h.router.routeResult = (input) => ({ kind: "selected", decisionId: input.decisionId ?? "decision", role: "executor", model: { providerID: "test", id: "model" } })
-    const task = await h.engine.create({ prompt: "Build feature", callerSessionID: "root", objective: { text: "Build feature", criteria: [{ id: "ui", text: "UI works" }], constraints: ["Keep API stable"], options: ["Use existing components"] } })
+    const task = await h.engine.create({ prompt: "Build feature", callerSessionID: "root", objective: { text: "Build feature", criteria: [{ id: "ui", text: "UI works" }, { id: "manual", text: "Document usage" }], constraints: ["Keep API stable"], options: ["Use existing components"] } })
     await succeed(h, task.id)
+    await h.engine.judge(task.id, "root", "manual", "accepted", task.id, ["Manual checked"], [])
     await h.engine.judge(task.id, "root", "ui", "revision_needed", task.id, [], ["UI state is missing"])
     const input = { rootTaskID: task.id, callerSessionID: "root", sourceTaskID: task.id, revisionKey: "ui-v1", criterionIDs: ["ui"], prompt: "Add missing UI state" }
     const revised = await h.engine.revise(input)
+    const brief = h.router.routeInputs.at(-1)!.prompt
+    for (const item of [input.prompt, "Build feature", "UI works", "Keep API stable"]) expect(brief.split(item)).toHaveLength(2)
+    expect(brief).not.toContain("Document usage")
     expect(revised.id).not.toBe(task.id)
     expect(revised.rootTaskID).toBe(task.id)
     expect(revised.requiredRole).toBeUndefined()

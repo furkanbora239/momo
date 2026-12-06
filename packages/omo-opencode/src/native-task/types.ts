@@ -35,7 +35,10 @@ export type NativeCandidate = {
   rationale?: string
 }
 
-export type NativeRouteInput = {
+export const nativeTaskCapabilities = ["vision", "audio", "video"] as const
+export type NativeTaskRequirements = { requiredContextLength?: number; requiredCapabilities?: readonly (typeof nativeTaskCapabilities[number])[] }
+
+export type NativeRouteInput = NativeTaskRequirements & {
   topology?: "direct" | "department"
   decisionId?: string
   prompt: string
@@ -104,7 +107,7 @@ export type NativeFailedWorkerAttempt = {
   failedAt: number
 }
 
-export type NativeTask = {
+export type NativeTask = NativeTaskRequirements & {
   id: string
   rootTaskID: string
   objective?: NativeObjective
@@ -131,6 +134,7 @@ export type NativeTask = {
   excludedAdvisors?: readonly NativeModelRef[]
   maintenance?: true
   model?: NativeModelRef
+  firstPrompt?: "ready" | "sending" | "submitted"
   dispatchStatus?: "pending" | "recorded" | "launch_pending" | "launch_denied"
   outcomeStatus?: "pending" | "recorded"
   routeStatus?: "pending" | "routed"
@@ -203,6 +207,7 @@ export type NativeTaskRepository = {
 export type NativeTaskRuntime = {
   resolveCaller(sessionID: string): Promise<{ role: NativeTaskRole; rootSessionID: string; model?: NativeModelRef }>
   createSession(input: { taskID: string; rootSessionID: string; parentSessionID: string; role: NativeTaskRole; model: NativeModelRef; replacement?: true; allocationGeneration?: number }): Promise<{ sessionID: string }>
+  hasOriginalPrompt?(task: NativeTask): Promise<boolean>
   start(input: { sessionID: string; prompt: string; deadlineAt?: number }): Promise<void>
   inspect(sessionID: string): Promise<{ state: "running" | "idle" | "interrupted" | "succeeded" | "failed" | "missing"; result?: string; error?: string; failureID?: string; failureModel?: NativeModelRef; failureAt?: number; rejectedBeforeWork?: true; failureRejection?: import("../native-catalog/model-continuity-evidence").NativeModelRejection; failureQuota?: import("../native-catalog/model-quota-evidence").NativeQuotaFailure; usage?: NativeTaskUsage }>
   resume(input: { taskID: string; sessionID: string }): Promise<void>

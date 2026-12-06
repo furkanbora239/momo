@@ -124,6 +124,19 @@ export function createNativeSessionRuntime(input: {
     launchPrompt(api, args.sessionID, args.prompt, messageID, onLaunchError)
   }
 
+  async function hasOriginalPrompt(task: NativeTask): Promise<boolean> {
+    if (!task.sessionID) return false
+    await ownedSession(task.sessionID)
+    const id = startMessageID(task.id, false)
+    try {
+      const message = await (await client()).session.message.get({ sessionID: task.sessionID, messageID: id })
+      return message.type === "user" && message.id === id
+    } catch (error) {
+      if (isMessageNotFoundError(error) || asRecord(error)?.status === 404) return false
+      throw error
+    }
+  }
+
   async function resume(args: Parameters<NativeTaskRuntime["resume"]>[0]): Promise<void> {
     const task = await input.repository.get(args.taskID)
     if (task === undefined || task.sessionID !== args.sessionID) throw new Error("Cannot resume an unknown native task session")
@@ -408,6 +421,9 @@ export function createNativeSessionRuntime(input: {
     if (session.agent === undefined || await input.isRegisteredOwnedAgent?.(session.agent) === false) {
       throw new Error("Native child role is no longer registered as an installed momo agent")
     }
+    if (input.beforeTaskTransport && task.decisionId && !initialPrompt && !task.failedWorkerAttempt && task.firstPrompt !== "submitted" && !await hasOriginalPrompt(task)) {
+      throw new Error("Native continuation requires evidence of the original prompt submission")
+    }
     await input.beforeTaskTransport?.(task, session.model, initialPrompt)
   }
 
@@ -428,6 +444,7 @@ export function createNativeSessionRuntime(input: {
   }
 
   return {
+    hasOriginalPrompt,
     resolveCaller,
     currentUserTurn,
     createSession,

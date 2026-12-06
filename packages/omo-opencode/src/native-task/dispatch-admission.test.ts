@@ -66,3 +66,34 @@ test("restart cannot backfill a launch receipt and resume a never-admitted initi
   expect(h.runtime.resumes).toHaveLength(0)
   expect(writes).toBe(0)
 })
+
+test.each(["ready", "sending", "submitted-at-backend", "historic-empty", "historic-recorded", "denied-ready"] as const)(
+  "restart resolves original prompt boundary: %s", async scenario => {
+    const h = createHarness()
+    const prompts: string[] = []
+    let writes = 0
+    const router = Object.assign(h.router, { recordDispatch: async () => { writes++ } })
+    const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => scenario === "submitted-at-backend" })
+    runtime.start = async args => { prompts.push(args.prompt) }
+    const options = { repository: h.repository, runtime, router }
+    const task = await createNativeTaskEngine(options).create({ callerSessionID: "root", prompt: "Check the signed report", scope: "one report" })
+    const original = prompts.pop()
+    expect(original).toContain(task.prompt)
+    const historic = scenario.startsWith("historic")
+    await h.repository.save({ ...task, firstPrompt: historic ? undefined : scenario.endsWith("ready") ? "ready" : "sending",
+      dispatchStatus: scenario === "historic-empty" ? "pending" : "recorded" })
+    if (scenario === "denied-ready") router.revalidateSelected = async () => ({ kind: "awaiting_selection", decisionId: task.decisionId!, candidates: [], reason: "role no longer registered" })
+    const restarted = createNativeTaskEngine(options)
+    await restarted.reconcile()
+    const recovered = await restarted.status(task.id, "root")
+    expect(writes).toBe(1)
+    expect(prompts).toEqual(scenario === "ready" ? [original!] : [])
+    expect(runtime.resumes).toHaveLength(scenario === "submitted-at-backend" ? 1 : 0)
+    if (scenario === "denied-ready") {
+      expect(recovered.state).toBe("awaiting_selection")
+      expect(recovered.sessionID).toBeUndefined()
+      expect(recovered.allocationGeneration).toBe(1)
+    } else if (scenario === "submitted-at-backend") expect(recovered.firstPrompt).toBe("submitted")
+    else if (scenario !== "ready") expect(recovered).toMatchObject({ state: "failed", error: expect.stringContaining("unconfirmed") })
+  },
+)

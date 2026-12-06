@@ -38,6 +38,9 @@ export async function handleNativeTaskEvent(
 
   switch (event.type) {
     case "execution.started":
+      // An allocation or receipt is not proof. Only the backend's original
+      // message confirms submission; if it isn't visible yet, recovery rechecks.
+      if (task.firstPrompt === "sending" && await deps.runtime.hasOriginalPrompt?.(task).catch(() => false)) task.firstPrompt = "submitted"
       task.state = "running"
       task.error = undefined
       break

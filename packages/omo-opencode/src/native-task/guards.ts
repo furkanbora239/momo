@@ -42,11 +42,47 @@ export function applyRoute(task: NativeTask, result: NativeRouteResult): void {
   task.decisionId = result.decisionId
 }
 
+export function releaseUnstartedSession(task: NativeTask): void {
+  task.sessionID = undefined
+  task.role = undefined
+  task.model = undefined
+  task.firstPrompt = undefined
+  task.dispatchStatus = undefined
+  task.dispatchError = undefined
+  task.startedAt = undefined
+  task.attempts = 0
+  task.allocationGeneration = (task.allocationGeneration ?? 0) + 1
+}
+
+function managerPrompt(task: NativeTask): string {
+  const capsule = task.objectiveContext
+  if (!capsule || task.kind !== "task") return task.prompt
+  const sections = [task.prompt]
+  const seen = new Set([task.prompt, task.scope, task.acceptance])
+  function add(label: string, text: string) {
+    if (seen.has(text)) return
+    seen.add(text)
+    sections.push(`${label}: ${text}`)
+  }
+  // The root user turn is authoritative; the bounded capsule accompanies children.
+  add("Objective", task.objective?.text ?? capsule.text)
+  for (const criterion of capsule.criteria) {
+    if (task.criterionIDs && !task.criterionIDs.includes(criterion.id)) continue
+    // The capsule may contain shortened copies of the prompt, acceptance or user turn.
+    if ([...seen].some(text => text?.slice(0, 300) === criterion.text)) continue
+    add(criterion.id, criterion.text)
+  }
+  for (const constraint of capsule.constraints) add("Constraint", constraint)
+  return sections.join("\n\n")
+}
+
 export function routeInput(task: NativeTask) {
   return {
     ...(task.topology !== undefined ? { topology: task.topology } : {}),
     ...(task.decisionId !== undefined ? { decisionId: task.decisionId } : {}),
-    prompt: task.objective && task.objectiveSource === "user_turn" ? `User objective:\n${task.objective.text}\n\nCurrent assignment:\n${task.prompt}` : task.prompt,
+    prompt: managerPrompt(task),
+    requiredContextLength: task.requiredContextLength,
+    requiredCapabilities: task.requiredCapabilities,
     ...(task.scope !== undefined ? { scope: task.scope } : {}),
     ...(task.acceptance !== undefined ? { acceptance: task.acceptance } : {}),
     parentRole: task.parentRole,

@@ -197,7 +197,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
         }
         if (input.action === "list") return response(await listTasksForCaller(repository, tool.sessionID, "task", input))
         if (input.action === "create") {
-          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: await sessionRuntime.currentUserTurn(tool.sessionID), callerSessionID: tool.sessionID, kind: "task" })
+          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, requiredContextLength: input.requiredContextLength, requiredCapabilities: input.requiredCapabilities, topology: input.topology, userTurn: await sessionRuntime.currentUserTurn(tool.sessionID), callerSessionID: tool.sessionID, kind: "task" })
           return response(taskToolView(input.waitMs === undefined ? created : await nativeEngine.wait(created.id, tool.sessionID, input.waitMs), input.view, tool.sessionID))
         }
         const task = await taskForCaller(repository, input.taskID, tool.sessionID, "task")

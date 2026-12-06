@@ -1,6 +1,6 @@
 import { workerRetryDeadline } from "./worker-continuity"
 import { errorText } from "./lifecycle"
-import { applyRoute } from "./guards"
+import { applyRoute, releaseUnstartedSession } from "./guards"
 import { NativeAssessedTransportError } from "../native-routing"
 import type { NativeTask, NativeTaskRepository, NativeTaskRouter, NativeTaskRuntime } from "./types"
 
@@ -39,7 +39,7 @@ export async function runNativeTask(
   task.lastActivityAt = deps.now()
   task.startedAt ??= deps.now()
   await deps.save(task)
-  const firstLaunch = task.sessionID === undefined && task.attempts === 1 && !task.maintenance && !task.failedWorkerAttempt
+  const firstLaunch = (task.sessionID === undefined || task.firstPrompt === "ready") && !task.maintenance && !task.failedWorkerAttempt
   try {
     if (task.sessionID === undefined) {
       const session = await deps.runtime.createSession({
@@ -55,13 +55,18 @@ export async function runNativeTask(
       // Persist the gate with the allocation. Restart must not treat this
       // empty, unreceipted session as an ordinary continuation.
       const requireReceipt = deps.requireDispatchReceipt && task.replacementStart !== "pending"
-      if (requireReceipt) task.dispatchStatus = "launch_pending"
+      if (requireReceipt) {
+        task.dispatchStatus = "launch_pending"
+        task.firstPrompt = "ready"
+      }
       await deps.save(task)
       if (task.replacementStart !== "pending") {
         await deps.onAllocated(task)
         if (requireReceipt && task.dispatchStatus !== "recorded") throw new Error("Initial dispatch could not be recorded.")
-        await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
-        return
+        if (!requireReceipt) {
+          await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
+          return
+        }
       }
     }
     if (task.replacementStart === "pending") {
@@ -76,6 +81,18 @@ export async function runNativeTask(
       return
     }
     if (task.dispatchStatus === "launch_pending") throw new Error("Initial dispatch was not recorded before recovery. Create a new task.")
+    if (task.firstPrompt === "ready") {
+      if (task.dispatchStatus !== "recorded") throw new Error("Initial dispatch has no receipt.")
+      task.firstPrompt = "sending"
+      await deps.save(task)
+      await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
+      return
+    }
+    if (deps.requireDispatchReceipt && !task.failedWorkerAttempt && task.firstPrompt !== "submitted") {
+      if (!await deps.runtime.hasOriginalPrompt?.(task)) throw new Error("Initial prompt submission is unconfirmed. Inspect the session before creating another task.")
+      task.firstPrompt = "submitted"
+      await deps.save(task)
+    }
     await deps.onResume(task)
   } catch (error) {
     let failure = error
@@ -87,21 +104,14 @@ export async function runNativeTask(
       if (result?.kind === "awaiting_selection") {
         // No prompt was issued. Preserve task/decision history, but never reuse
         // the old empty session with a different caller-selected assignment.
-        task.sessionID = undefined
-        task.role = undefined
-        task.model = undefined
-        task.dispatchStatus = undefined
-        task.dispatchError = undefined
-        task.startedAt = undefined
-        task.attempts = 0
-        task.allocationGeneration = (task.allocationGeneration ?? 0) + 1
+        releaseUnstartedSession(task)
         applyRoute(task, result)
         await deps.save(task)
         return
       }
     }
     task.error = errorText(failure)
-    if (task.dispatchStatus === "launch_pending") {
+    if (!task.failedWorkerAttempt && deps.requireDispatchReceipt && task.sessionID && task.dispatchStatus !== "recorded") {
       task.dispatchStatus = "launch_denied"
       task.dispatchError = task.error
     }

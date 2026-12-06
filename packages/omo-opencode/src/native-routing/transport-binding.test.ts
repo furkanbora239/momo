@@ -276,7 +276,7 @@ test("historical Jev selections and future digest versions decode but do not aut
   }
 })
 
-test.each(["context", "capability", "ledger", "post-receipt context", "post-receipt capability", "manager", "caller"] as const)(
+test.each(["context", "capability", "ledger", "post-receipt context", "post-receipt capability", "recover context", "recover capability", "manager", "caller"] as const)(
   "native create and V2 prompt admission: %s", async scenario => {
     const directory = await mkdtemp(join(tmpdir(), "native-launch-"))
     try {
@@ -355,17 +355,30 @@ test.each(["context", "capability", "ledger", "post-receipt context", "post-rece
       })
       const start = runtime.start
       runtime.start = async args => { starts++; await start(args) }
-      const router = { ...f.router, route: (input: NativeRouteInput) => f.router.route({
-        ...input, requiredContextLength: 900, requiredCapabilities: ["vision"],
-      }) }
-      const engine = createNativeTaskEngine({ repository, router, runtime })
-      let task = await engine.create({ callerSessionID: root.id, prompt: "Inspect the provided image", topology: "direct" })
+      const engine = createNativeTaskEngine({ repository, router: f.router, runtime })
+      let task = await engine.create({ callerSessionID: root.id, prompt: "Inspect the provided image", topology: "direct", requiredContextLength: 900, requiredCapabilities: ["vision"] })
       if (scenario === "caller") {
         expect(task.state).toBe("awaiting_selection")
         expect(allocations).toBe(0)
         task = await engine.select(task.id, root.id, alias, "worker")
       }
       expect(allocations).toBe(1)
+      if (scenario === "recover context" || scenario === "recover capability") {
+        // Reopen both stores at the durable post-receipt/pre-send boundary.
+        await new Promise(resolve => setImmediate(resolve))
+        expect(prompts.splice(0)).toEqual([task.sessionID!])
+        starts = 0
+        await repository.save({ ...task, firstPrompt: "ready" })
+        if (scenario === "recover context") loseContext()
+        else loseCapability()
+        const restarted = createNativeTaskEngine({ repository: createFileNativeTaskRepository(taskPath), router: f.restart(), runtime })
+        await restarted.reconcile()
+        expect(await restarted.status(task.id, root.id)).toMatchObject({ state: "failed", error: "no eligible available models" })
+        expect(await f.catalog.catalog.readTransport(alias)).toBe(originalBinding)
+        expect(starts).toBe(0)
+        expect(prompts).toEqual([])
+        return
+      }
       if (scenario === "manager" || scenario === "caller") {
         expect(task).toMatchObject({ state: "running", dispatchStatus: "recorded", model: alias })
         expect(f.latest().selected?.by).toBe(scenario === "manager" ? "jev" : "caller")

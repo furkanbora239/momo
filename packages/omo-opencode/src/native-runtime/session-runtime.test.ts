@@ -218,6 +218,16 @@ describe("native V2 session runtime", () => {
     expect((args.metadata as Record<string, unknown>).momoNativeTask).toMatchObject({ taskID: h.task.id, rootSessionID: "ses_root", role: "worker" })
   })
 
+  it("only confirms the deterministic original user message in the task session", async () => {
+    const h = harness()
+    await h.runtime.start({ sessionID: h.task.sessionID!, prompt: h.task.prompt })
+    const { id } = h.calls.find(call => call.name === "prompt")!.input as { id: string }
+    for (const [messageID, type, confirmed] of [["another", "user", false], [id, "synthetic", false], [id, "user", true]] as const) {
+      h.setContext([{ id: messageID, type, text: h.task.prompt, time: { created: 1 } }])
+      expect(await h.runtime.hasOriginalPrompt!(h.task)).toBe(confirmed)
+    }
+  })
+
   it("rejects a role that disappears after allocation and before the first prompt", async () => {
     let registered = true
     const h = harness(undefined, undefined, undefined, async () => registered)

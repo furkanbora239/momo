@@ -82,6 +82,14 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
           }
           const inspection = await deps.options.runtime.inspect(current.sessionID ?? "")
           if (inspection.state === "running") {
+            if (deps.options.router.recordDispatch && !current.failedWorkerAttempt && current.firstPrompt !== "submitted") {
+              if (!await deps.options.runtime.hasOriginalPrompt?.(current)) {
+                await deps.finishFromInspection(current, { state: "failed", error: "Active session has no confirmed original prompt. Inspect before continuing." })
+                return
+              }
+              current.firstPrompt = "submitted"
+              await deps.save(current)
+            }
             if (current.state === "queued" && current.resumeInPlace === true) deps.inPlaceLeases.add(current.id)
             return
           }
