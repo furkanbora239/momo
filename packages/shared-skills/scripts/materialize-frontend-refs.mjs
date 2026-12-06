@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { frontendSkillRoot, thirdPartyMaterializeMap, upstreamsRoot } from "./frontend-refs-manifest.mjs";
-import { prepareOpenDesign, readOpenDesignCache } from "./open-design-cache.mjs";
+import { readOpenDesignCache } from "./open-design-cache.mjs";
 
 function upstreamPopulated(name) {
 	const dir = join(upstreamsRoot, name);
@@ -26,16 +27,15 @@ export function isSkillMarkdownSourcePath(sourcePath) {
 	return normalizedPath === "SKILL.md" || normalizedPath.endsWith("/SKILL.md");
 }
 
-function materializedContent(relTarget, sourcePath) {
-	const content = readFileSync(sourcePath, "utf8");
+function materializedContent(relTarget, sourcePath, bytes) {
 	const isDesignpowersSkillReference = relTarget.startsWith("references/designpowers/vendor/skills/")
 		&& relTarget.endsWith("/reference.md")
 		&& isSkillMarkdownSourcePath(sourcePath);
-	if (relTarget.endsWith("/SKILL.md") || isDesignpowersSkillReference) return normalizeSkillFrontmatter(content);
-	return content;
+	if (relTarget.endsWith("/SKILL.md") || isDesignpowersSkillReference) return normalizeSkillFrontmatter(bytes.toString("utf8"));
+	return bytes;
 }
 
-export function materializeFrontendRefs({ strict = false, openDesign = readOpenDesignCache() } = {}) {
+export function materializeFrontendRefs({ strict = false, openDesign = readOpenDesignCache(), pins } = {}) {
 	const map = thirdPartyMaterializeMap();
 	const requiredUpstreams = new Set(Object.values(map).map((entry) => entry.upstream));
 
@@ -60,12 +60,14 @@ export function materializeFrontendRefs({ strict = false, openDesign = readOpenD
 	let materialized = 0;
 	for (const [relTarget, { upstream, source }] of Object.entries(map)) {
 		const sourcePath = join(upstreamsRoot, upstream, source);
-		if (upstream !== "open-design" && !existsSync(sourcePath)) {
+		if (!pins && upstream !== "open-design" && !existsSync(sourcePath)) {
 			throw new Error(`[materialize] missing upstream source: ${upstream}/${source} for ${relTarget}`);
 		}
 		const targetPath = join(frontendSkillRoot, relTarget);
 		mkdirSync(dirname(targetPath), { recursive: true });
-		writeFileSync(targetPath, upstream === "open-design" ? openDesign.get(source) : materializedContent(relTarget, sourcePath));
+		const bytes = upstream === "open-design" ? openDesign.get(source) : materializedContent(relTarget, sourcePath,
+			pins ? execFileSync("git", ["cat-file", "blob", `${pins[upstream]}:${source}`], { cwd: join(upstreamsRoot, upstream) }) : readFileSync(sourcePath));
+		writeFileSync(targetPath, bytes);
 		materialized += 1;
 	}
 
@@ -75,8 +77,10 @@ export function materializeFrontendRefs({ strict = false, openDesign = readOpenD
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const strict = process.argv.includes("--strict");
-	const result = materializeFrontendRefs({ strict, openDesign: strict ? await prepareOpenDesign() : readOpenDesignCache() });
-	if (result.skipped && strict) process.exit(1);
+	if (strict) {
+		const { materializeSharedUpstreams } = await import("../../omo-codex/plugin/scripts/materialize-shared-upstreams.mjs");
+		await materializeSharedUpstreams({ strict });
+	} else materializeFrontendRefs();
 }
 
 export const __scriptPath = fileURLToPath(import.meta.url);
