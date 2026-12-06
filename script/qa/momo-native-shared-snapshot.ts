@@ -16,7 +16,7 @@ const binary = process.env.MOMO_NATIVE_OPENCODE_BIN
 assert(binary && isAbsolute(binary), "Set MOMO_NATIVE_OPENCODE_BIN to the real binary, not a user launcher")
 const evidence = process.env.MOMO_NATIVE_EVIDENCE_DIR ?? join(process.cwd(), ".omo/evidence/20261206-shared-snapshot")
 await mkdir(evidence, { recursive: true })
-const qa = await harness(binary, evidence, { allowConcurrentMessageWrites: true })
+const qa = await harness(binary, evidence, { skipLiveDatabase: true })
 const producerOutput = process.env.MOMO_QA_PRODUCER_OUTPUT
 const mode = process.argv.includes("--public") ? "published" : producerOutput ? "prerelease" : "fixture"
 const asOf = new Date().toISOString()
@@ -232,7 +232,7 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     const first = await consumed(cachePath)
     assert.equal(sha256(first), receipt.publicSHA256)
     const secondEvidence = join(evidence, "second-native-client")
-    const second = await harness(binary, secondEvidence, { allowConcurrentMessageWrites: true })
+    const second = await harness(binary, secondEvidence, { skipLiveDatabase: true })
     try {
       await installFixture(second)
       const surface = await second.start()
