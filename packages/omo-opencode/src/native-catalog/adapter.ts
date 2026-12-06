@@ -17,7 +17,7 @@ import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "
 import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
 import { connectedNativeProviders, isNativeModelProviderConnected, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
-import { nativeRuntimeBinding, matchesHostRequest } from "./runtime-transport"
+import { nativeRuntimeBinding, nativeTargetConfiguration, matchesHostRequest } from "./runtime-transport"
 
 export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions) {
   const now = options.now ?? Date.now
@@ -133,7 +133,8 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
       const enriched = { ...fact, ...(anonymousAccess ? { anonymousAccess } : {}), ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
-        ...(binding ? { transportModelID: model.modelID, effortVariants: binding.efforts.map(option => option.id), effortOptions: binding.efforts } : {}),
+        ...(binding && state ? { transportModelID: model.modelID, effortVariants: binding.efforts.map(option => option.id), effortOptions: binding.efforts,
+          targetConfiguration: nativeTargetConfiguration(state.provider, model, binding) } : {}),
         ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
       const row = policy ? { ...enriched, available: false } : enriched
       facts.push(row)

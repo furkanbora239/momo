@@ -56,6 +56,15 @@ export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo)
   return nativeRuntimeBinding(provider, model)?.transport
 }
 
+/** Only export known public SDK identifiers. A custom package or private
+ * endpoint remains bound by the fingerprint, not disclosed to the manager. */
+export function nativeTargetConfiguration(provider: ProviderInfo, model: ModelInfo, binding: NonNullable<ReturnType<typeof nativeRuntimeBinding>>) {
+  const publicAdapters = ["@opencode/ai/providers/openai", "@opencode/ai/providers/openai-compatible", "@opencode/ai/providers/openai/chat"]
+  return { modelEnabled: model.enabled, providerActivation: provider.activation,
+    endpointScheme: binding.endpoint.startsWith("https:") ? "https" as const : "http" as const,
+    ...(publicAdapters.includes(binding.sdk) ? { sdk: binding.sdk } : {}) }
+}
+
 /** These observations are ephemeral. Never include URLs, bodies or headers in a receipt. */
 export async function matchesHostRequest(binding: NonNullable<ReturnType<typeof nativeRuntimeBinding>>, model: ModelInfo,
   variant: string | undefined, host: NativeHostRequest) {

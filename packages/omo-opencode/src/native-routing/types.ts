@@ -50,6 +50,13 @@ export interface NativePublishedModelMetadata {
 }
 
 export interface NativeModelFacts extends NativeModelRef {
+  /** Public observations on the bound catalog row, not a liveness probe. */
+  readonly targetConfiguration?: {
+    readonly modelEnabled: boolean
+    readonly providerActivation: "auto" | "enabled" | "disabled"
+    readonly endpointScheme: "http" | "https"
+    readonly sdk?: string
+  }
   readonly transportModelID?: string
   readonly displayName?: string
   readonly family?: string

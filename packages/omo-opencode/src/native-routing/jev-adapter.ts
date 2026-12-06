@@ -2,7 +2,7 @@ import { nativeJevBillingBinding, sameNativeJevBinding } from "./jev-billing-bin
 import { usageFromAttempts } from "./jev-http-usage"
 import { NativeJevUsageError, jevUsage } from "./jev-usage"
 import { DecisionCoreError, NativeJevAdmissionError, createJevClient, type JevClient, type JevClientDeps, type JevQuestionSet, type PostJson } from "@oh-my-opencode/decision-core"
-import { NativeJevNoSelection, NativeJevPartialTournamentError, selectNativeManager } from "./jev-manager-selection"
+import { NativeJevNoSelection, NativeJevPartialTournamentError, selectNativeManager, type NativeFitAccess } from "./jev-manager-selection"
 import { nativeJevWireFits, NATIVE_JEV_MAX_ATTEMPTS } from "./jev-routing-wire"
 import { NativeTopologyFailure } from "./topology-failure"
 import type { NativeCandidate, NativeJev, NativeJevAnswer, NativeJevBillingBinding, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
@@ -61,6 +61,7 @@ export function nativeJevFailureAdmission(error: unknown): boolean {
 }
 
 export type NativeJevBackendDeps = JevClientDeps & {
+  readonly fitAccess?: NativeFitAccess
   /** Called for each HTTP request, including later stages and retries. */
   readonly beforeRequest?: (request: NativeJevRequest) => Promise<void> | void
   readonly confidenceThreshold?: number
@@ -159,7 +160,7 @@ export function createNativeJevBackend(deps: NativeJevBackendDeps): NativeJev {
         (client) => selectNativeManager(client, binding, request, async candidate => {
           finalist = candidate
           return await beforeAssessment?.(candidate)
-        }, deps.confidenceThreshold), {
+        }, deps.confidenceThreshold, deps.fitAccess), {
           audit, routing: binding,
           beforeRequest: async () => {
             await deps.beforeRequest?.(request)

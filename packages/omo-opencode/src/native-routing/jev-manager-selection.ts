@@ -7,6 +7,11 @@ import { NativeTopologyFailure, type NativeTopologyDecision } from "./topology-f
 import { compactCandidate, nativeJevWireFits, NATIVE_JEV_MAX_STAGES, NATIVE_JEV_MODELS_PER_BATCH } from "./jev-routing-wire"
 import type { NativeCandidate, NativeJevAnswer, NativeJevBillingBinding, NativeJevRequest } from "./types"
 
+export type NativeFitAccess = (role: NativeCandidate["role"]) => Promise<{
+  rolePolicy: Readonly<Record<string, string>>
+  registeredToolSample: readonly string[] | null
+}>
+
 const department = (role: string) => role === "planner" || role === "executor" || role === "reviewer"
 const choice = (name: string, instructions: string, criteria: Record<string, string>): JevQuestionSet =>
   ({ [name]: { type: "choice", instructions, criteria } })
@@ -32,6 +37,7 @@ export async function selectNativeManager(
   client: JevClient, binding: NativeJevBillingBinding, request: NativeJevRequest,
   beforeAssessment?: (candidate: NativeCandidate) => Promise<string | undefined>,
   confidenceThreshold = 0.75,
+  fitAccess?: NativeFitAccess,
 ): Promise<NativeJevAnswer> {
   const capturedAt = Date.now()
   const stages: { stage: string; result: JevCallResult }[] = []
@@ -185,8 +191,10 @@ export async function selectNativeManager(
     const effectiveEffort = efforts?.find(option => option.id === variant)?.effective
     const result = await ask("modelAdequacy", JSON.stringify({
       ...task, lane, role,
-      access: { ownership: nativeRoleDescriptions[role], project: "same project as caller", specificResources: "only as established in the brief" },
-      selectedCandidate: { ...finalist, transportBinding, variant, effectiveEffort: effectiveEffort ?? "no override" },
+      access: { ownership: nativeRoleDescriptions[role], project: "same project as caller", specificResources: "only as established in the brief",
+        ...await fitAccess?.(selected.candidate.role), effectiveChildTools: "not observed", pathAuthorization: "not observed" },
+      selectedCandidate: { ...finalist, targetConfiguration: selected.candidate.facts.targetConfiguration,
+        transportBinding, variant, effectiveEffort: effectiveEffort ?? "no override" },
     }), prospectiveFitQuestions)
     const { verdict, ...prospectiveFit } = validatedProspectiveFit(result)
     return {

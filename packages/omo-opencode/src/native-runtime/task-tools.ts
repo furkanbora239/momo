@@ -5,6 +5,7 @@ import { readNativeToolCapabilities } from "./tool-capabilities"
 import { taskToolView } from "./task-tool-brief"
 import { NativeJevAdmissionError } from "@oh-my-opencode/decision-core"
 import { nativeJevApiKey } from "./jev-credentials"
+import { createNativeFitAccess } from "./fit-access"
 import { createNativeModelAdmission, createNativeTaskTransportAdmission } from "./model-admission"
 import { z } from "zod"
 import { createNativeModelPolicyHealth } from "../native-catalog/model-policy-health"
@@ -96,6 +97,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     maxAttempts: managerConfig.jev.max_attempts,
     confidenceThreshold: managerConfig.jev.confidence_threshold,
     beforeRequest: admission.beforeRoutingRequest,
+    fitAccess: createNativeFitAccess(() => ctx.tool.list()),
     async getApiKey() {
       await admission.assertManagerProvider()
       try { return await nativeJevApiKey(ctx, managerConfig.jev) }

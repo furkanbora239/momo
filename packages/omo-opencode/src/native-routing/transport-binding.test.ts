@@ -157,6 +157,7 @@ test("the native effort survives ledger reload and cannot be stripped or rebound
   const effortQuestion = evidence.httpAttempts[2]?.requestBody.questions.effort
   expect(effortQuestion?.type === "choice" && JSON.parse(effortQuestion.criteria.quick!)).toEqual({ control: "reasoningEffort", value: "high" })
   expect(JSON.parse(evidence.httpAttempts[3]!.requestBody.state).selectedCandidate).toMatchObject({
+    targetConfiguration: { modelEnabled: true, providerActivation: "enabled", endpointScheme: "https", sdk: "@opencode/ai/providers/openai" },
     transportModelID: "release-1", variant: "quick", effectiveEffort: { control: "reasoningEffort", value: "high" },
   })
   expect(parseNativeLedgerRecord(f.latest())?.type).toBe("decision")
