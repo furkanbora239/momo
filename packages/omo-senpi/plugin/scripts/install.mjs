@@ -290,8 +290,8 @@ var REQUIRED_PLUGIN_ARTIFACTS = [
 ];
 async function ensurePluginArtifacts(context) {
   if (context.allowBuild) {
+    await context.runCommand("node", [join4("packages", "omo-codex", "plugin", "scripts", "materialize-shared-upstreams.mjs"), "--strict"], { cwd: context.repoRoot });
     await context.runCommand("node", [join4(context.pluginPath, "scripts", "build-extension.mjs")], { cwd: context.repoRoot });
-    await context.runCommand("node", [join4("packages", "omo-codex", "plugin", "scripts", "materialize-shared-upstreams.mjs")], { cwd: context.repoRoot });
     await context.runCommand("node", [join4(context.pluginPath, "scripts", "sync-skills.mjs")], { cwd: context.repoRoot });
     await context.runCommand("node", [join4(context.pluginPath, "scripts", "build-install.mjs")], { cwd: context.repoRoot });
     await context.runCommand("node", [join4(context.pluginPath, "scripts", "stage-lsp-daemon-runtime.mjs")], { cwd: context.repoRoot });
