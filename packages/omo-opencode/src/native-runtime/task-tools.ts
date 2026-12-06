@@ -120,6 +120,10 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     client,
     repository,
     beforeModelRequest: admission.beforeModelRequest,
+    beforeTaskTransport: async (task, model) => {
+      if (!task.decisionId) throw new Error("Native child task has no recorded routing decision")
+      await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model)
+    },
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,
     resolveOwnedAgentID: (role) => activeOwnedIDs.has(`momo-${role}`) ? `momo-${role}` : undefined,
     verifySessionOwner: async (session) => {

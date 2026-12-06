@@ -5,7 +5,7 @@ import { NativeJevAdmissionError, createJevClient, type JevClient, type JevClien
 import { candidateCriteria, JEV_CHOICE_LIMIT, stagedNativeAnswer } from "./jev-staged-selection"
 import { modelAdequacyQuestions, nativeTaskBrief, validatedJevChoice, validatedModelAdequacy } from "./jev-choice"
 import { NativeTopologyFailure } from "./topology-failure"
-import type { NativeJev, NativeJevAnswer, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
+import type { NativeCandidate, NativeJev, NativeJevAnswer, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
 
 const candidateKey = (role: string, providerID: string, id: string): string => `${role}|${providerID}/${id}`
 
@@ -59,12 +59,13 @@ async function rankNativeCandidate(client: JevClient, request: NativeJevRequest)
   }
 }
 
-async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
+async function nativeAnswer(client: JevClient, request: NativeJevRequest, beforeAssessment?: (candidate: NativeCandidate) => Promise<void> | void): Promise<NativeJevAnswer> {
   const answer = await rankNativeCandidate(client, request)
   const candidate = request.candidates.find(item => item.role === answer.role && item.model.providerID === answer.model.providerID && item.model.id === answer.model.id)
   if (!candidate) throw new Error("missing Jev finalist")
   const row = candidateCriteria([candidate])[candidateKey(candidate.role, candidate.model.providerID, candidate.model.id)]!
   try {
+    await beforeAssessment?.(candidate)
     const result = await client.ask(JSON.stringify({
       brief: nativeTaskBrief(request.input), selectedCandidate: JSON.parse(row),
     }), modelAdequacyQuestions)
@@ -81,7 +82,7 @@ async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promi
 }
 
 export function createNativeJevAdapter(client: JevClient): NativeJev {
-  return { choose: (request) => nativeAnswer(client, request) }
+  return { choose: (request, _audit, beforeAssessment) => nativeAnswer(client, request, beforeAssessment) }
 }
 
 function parseResponseBody(text: string): unknown {
@@ -200,9 +201,16 @@ export async function executeAuditedNativeJev<T>(
 export function createNativeJevBackend(deps: NativeJevBackendDeps): NativeJev {
   return {
     billingBinding: nativeJevBillingBinding(deps),
-    async choose(request, audit) {
+    async choose(request, audit, beforeAssessment) {
+      let finalist: NativeCandidate | undefined
       const execution = await executeAuditedNativeJev({ ...deps, session: request.input.rootSessionID },
-        (client) => nativeAnswer(client, request), { audit, beforeRequest: () => deps.beforeRequest?.(request) })
+        (client) => nativeAnswer(client, request, candidate => { finalist = candidate }), {
+          audit,
+          beforeRequest: async () => {
+            await deps.beforeRequest?.(request)
+            if (finalist) await beforeAssessment?.(finalist)
+          },
+        })
       return { ...execution.value, usage: execution.usage,
         source: { result: execution.value.source, httpAttempts: execution.attempts } }
     },

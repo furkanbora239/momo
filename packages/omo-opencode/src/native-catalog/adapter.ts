@@ -17,6 +17,7 @@ import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "
 import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
 import { connectedNativeProviders, isNativeModelProviderConnected, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
+import { nativeRuntimeTransport } from "./runtime-transport"
 
 export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions) {
   const now = options.now ?? Date.now
@@ -26,6 +27,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
   const healthStore = createProviderHealthStore(() => resolveNativeCatalogHealthDirectory(options.homeDirectory))
   const knowledgeStore = options.knowledgeStore ?? createNativeCatalogKnowledgeStore(join(omoDirectory, "native", "catalog-knowledge.json"))
   const markUnavailable = options.markProviderUnavailable ?? healthStore.markProviderUnavailable
+  const runtimeFacts = new WeakMap<NativeModelRef, { transport?: string; card?: NativeKnowledgeFact }>()
   let snapshotValue: NativeCatalogSnapshot = {
     fetchedAt: "", connectedProviders: [], models: [], sources: {}, transportModelIDs: {}, unregisteredLiveModels: {}, unavailableProviders: {},
   }
@@ -127,12 +129,14 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
       const enriched = { ...fact, ...(anonymousAccess ? { anonymousAccess } : {}), ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
         ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
-      facts.push(policy ? { ...enriched, available: false } : enriched)
+      const row = policy ? { ...enriched, available: false } : enriched
+      facts.push(row)
       const key = `${model.providerID}/${model.id}`
       if (options.readSharedCatalog && matchesReferenceTransport(model, state?.provider, true)) {
         const card = readBundledModelKnowledge(modelRef, { canonical: `${model.providerID}/${model.modelID}` })
         if (card) bootstrap.set(key, card)
       }
+      runtimeFacts.set(row, { transport: state && nativeRuntimeTransport(state.provider, model), card: bootstrap.get(key) })
       transportModelIDs[key] = model.modelID
       sources[key] = liveRecord === undefined
         ? ["opencode.provider.list", "opencode.model.list"]
@@ -221,7 +225,20 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     return visible
   }
 
-  const catalog: NativeCatalog = { listAvailable: async () => (await refresh()).models }
+  const catalog: NativeCatalog = {
+    listAvailable: async () => (await refresh()).models,
+    capturedTransport: row => runtimeFacts.get(row)?.transport,
+    async readTransport(ref) {
+      // Do not reuse a public cache generation or an in-flight catalog refresh
+      // as proof of which transport the native alias currently resolves to.
+      const models = (await options.context.model.list()).data.filter(model =>
+        model.providerID === ref.providerID && model.id === ref.id)
+      const providers = (await options.context.provider.list()).data.filter(provider => provider.id === ref.providerID)
+      if (models.length !== 1 || providers.length !== 1 || !models[0]!.enabled ||
+          models[0]!.status === "deprecated" || providers[0]!.activation === "disabled") return
+      return nativeRuntimeTransport(providers[0]!, models[0]!)
+    },
+  }
   const pool = {
     isAllowed(model) { return isModelAllowed(options.readPool?.() ?? controlStores.readPool(), model.providerID, model.id) },
     isConsultationAllowed(model) {
@@ -231,7 +248,10 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
   const knowledge: NativeKnowledge = {
     get(model) {
       const key = `${model.providerID}/${model.id}`
-      if (options.readSharedCatalog) return bootstrapValue.get(key) ?? { model, known: false }
+      if (options.readSharedCatalog) {
+        const captured = runtimeFacts.get(model)
+        return (captured ? captured.card : bootstrapValue.get(key)) ?? { model: { providerID: model.providerID, id: model.id }, known: false }
+      }
       const current = snapshotValue.models.find((item) => item.providerID === model.providerID && item.id === model.id)
       let local = options.readKnowledge?.(model)
       try {

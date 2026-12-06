@@ -5,8 +5,11 @@ import { taskDetail } from "./task-tool-output"
 import { deliveryMessageID } from "./delivery-message-id"
 import { createNativeSessionRuntime } from "./session-runtime"
 import type { NativeV2Client } from "./v2-service-client"
+import { NativeAssessedTransportError } from "../native-routing"
+import { transportChanged } from "../native-routing/assessed-transport"
 
-function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void) {
+function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void,
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>) {
   const sessions = new Map<string, SessionInfo>()
   const forms = new Map<string, FormDetail>()
   const inbox = new Map<string, { id: string; sessionID: string; delivery: string }>()
@@ -122,6 +125,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
       resolveOwnedAgentID: (role) => role === "worker" ? "momo-worker" : "momo-orchestrator",
       verifySessionOwner: async () => undefined,
       beforeModelRequest,
+      beforeTaskTransport,
       onEvent: async (event) => {
         if (event.type !== "question.asked") return
         task.state = "waiting_question"
@@ -159,6 +163,19 @@ function makeForm(id: string, sessionID: string, title: string, metadata?: Recor
 }
 
 describe("native V2 session runtime", () => {
+  it("checks the managed assignment after admission and before submitting the model prompt", async () => {
+    let admitted = false
+    const h = harness(async () => { admitted = true }, undefined, async (task, model) => {
+      expect(admitted).toBe(true)
+      expect(task.sessionID).toBe("ses_child")
+      expect(model).toEqual(task.model!)
+      throw new NativeAssessedTransportError(transportChanged)
+    })
+    h.sessions.set("ses_child", { ...h.sessions.get("ses_child")!, model: h.task.model })
+    await expect(h.runtime.start({ sessionID: "ses_child", prompt: "work" })).rejects.toThrow(transportChanged)
+    expect(h.calls.some(call => call.name === "prompt")).toBe(false)
+  })
+
   it("rejects unavailable provider admission before any native generation or form reply", async () => {
     const h = harness(async () => { throw new Error("provider disabled") })
     const task = await h.repository.get("ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1")

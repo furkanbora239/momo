@@ -1,5 +1,6 @@
 import { createNativeTaskID } from "./id"
 import { createHash } from "node:crypto"
+import { NativeAssessedTransportError } from "../native-routing"
 import { applyRoute, assertCanCreate, hasCapacity, routeInput, sameModel } from "./guards"
 import type {
   NativeTask,
@@ -345,7 +346,8 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
           runtime: options.runtime,
           save,
           now,
-          onAllocated: recordDispatch,
+          onAllocated: task => recordDispatch(task, true),
+          revalidateSelected: options.router.revalidateSelected,
           onResume: controls.resumeExecution,
           consumeInPlaceLease: (taskID) => inPlaceLeases.delete(taskID),
         })
@@ -505,7 +507,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     return children.every((child) => child !== undefined && isTerminal(child.state))
   }
 
-  async function recordDispatch(task: NativeTask): Promise<void> {
+  async function recordDispatch(task: NativeTask, launch = false): Promise<void> {
     if (task.dispatchStatus === "recorded" || task.decisionId === undefined || task.sessionID === undefined || task.role === undefined || task.model === undefined) return
     task.dispatchStatus = "pending"
     await save(task)
@@ -516,6 +518,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     } catch (error) {
       task.dispatchError = errorText(error)
       await save(task)
+      if (launch && error instanceof NativeAssessedTransportError) throw error
     }
   }
 
