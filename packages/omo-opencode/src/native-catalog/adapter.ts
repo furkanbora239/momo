@@ -15,7 +15,7 @@ import { readBundledModelKnowledge } from "./model-cards"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
 import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "./paths"
 import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
-import { connectedNativeProviders, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
+import { connectedNativeProviders, isNativeModelProviderConnected, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
 
 export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions) {
@@ -195,15 +195,19 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       allowPublicModel: options.readSharedCatalog ? (provider, _ref, model) => !!model && knownNativeAnonymousModel(provider, model) : undefined,
     })
     const allowed = new Set(current.providers.map((provider) => provider.id))
-    const filterKeys = <T>(records: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(records).filter(([key]) => allowed.has(key.split("/")[0])))
+    const models = snapshot.models.filter(model => isNativeModelProviderConnected(current, model) &&
+      (model.anonymousAccess !== true || current.publicModelKeys.has(`${model.providerID}/${model.id}`)))
+    const visibleKeys = new Set(models.map(model => `${model.providerID}/${model.id}`))
+    const filterModelKeys = <T>(records: Readonly<Record<string, T>>) =>
+      Object.fromEntries(Object.entries(records).filter(([key]) => visibleKeys.has(key)))
     const visible: NativeCatalogSnapshot = {
       ...snapshot,
       connectedProviders: snapshot.connectedProviders.filter((id) => allowed.has(id)),
-      models: snapshot.models.filter((model) => allowed.has(model.providerID) && (!current.publicOnlyProviders.includes(model.providerID) ||
-        (options.readSharedCatalog ? model.anonymousAccess === true : model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0))),
-      sources: filterKeys(snapshot.sources),
-      transportModelIDs: filterKeys(snapshot.transportModelIDs),
-      unregisteredLiveModels: filterKeys(snapshot.unregisteredLiveModels),
+      models,
+      sources: filterModelKeys(snapshot.sources),
+      transportModelIDs: filterModelKeys(snapshot.transportModelIDs),
+      unavailableModels: filterModelKeys(snapshot.unavailableModels ?? {}),
+      unregisteredLiveModels: Object.fromEntries(Object.entries(snapshot.unregisteredLiveModels).filter(([id]) => allowed.has(id))),
       unavailableProviders: { ...snapshot.unavailableProviders, ...current.unavailable },
     }
     if (generation === refreshGeneration) {

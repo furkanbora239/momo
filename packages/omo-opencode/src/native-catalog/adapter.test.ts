@@ -41,16 +41,66 @@ describe("native catalog adapter", () => {
   it("admits only independently verified anonymous Zen models without shared prices", async () => {
     const known = "mimo-v2.6-flash-free"
     const zero = [{ input: 0, output: 0 }]
-    const models = [model("opencode", known, { cost: zero }), model("opencode", "unverified-free", { cost: zero })]
-    const endpoint = { baseURL: "https://opencode.ai/zen/v1" }
-    const providers = [provider("opencode", { integrationID: "anonymous", settings: endpoint })]
+    const sdk = "@opencode/ai/providers/openai-compatible"
+    const exact = { cost: zero, package: sdk, canonical: `opencode/${known}` }
+    const models = [model("opencode", known, exact), model("opencode", "unverified-free", exact)]
+    const endpoint = { baseURL: "https://opencode.ai/inference/openai/v1" }
+    const binding = { integrationID: "opencode", package: sdk, settings: endpoint }
+    const providers = [provider("opencode", binding)]
     const adapter = createNativeCatalogAdapter({
       context: contextFixture({ providers, models }), readSharedCatalog: async () => undefined, readHealth: () => ({}),
       readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
     })
     expect((await adapter.refresh()).models).toMatchObject([{ id: known, anonymousAccess: true, inputPricePerMillion: 0, outputPricePerMillion: 0 }])
-    providers[0]!.settings = { ...endpoint, baseUrl: "https://custom.example.test" }
-    expect((await adapter.refresh()).models).toEqual([])
+    for (const override of [
+      { canonical: "anthropic" }, { integrationID: "unrelated" }, { package: "aisdk:@ai-sdk/openai-compatible" }, { settings: {} },
+      { settings: { baseURL: "https://opencode.ai/zen/v1" } }, { settings: { ...endpoint, transport: "websocket" } },
+      { settings: { ...endpoint, baseUrl: "https://custom.example.test" } }, { headers: { "x-proxy": "custom" } },
+    ]) {
+      providers[0] = provider("opencode", { ...binding, ...override })
+      expect((await adapter.refresh()).models).toEqual([])
+    }
+    providers[0] = provider("opencode", binding)
+    for (const override of [
+      { canonical: `anthropic/${known}` }, { canonical: "opencode/unverified-free" }, { id: "alias" },
+      { modelID: "unverified-free" }, { package: "aisdk:@ai-sdk/anthropic" }, { enabled: false }, { status: "deprecated" },
+      { settings: { baseURL: "https://opencode.ai/zen/v1" } }, { settings: { transport: "websocket" } },
+      { cost: [{ input: 0, output: 1 }] }, { cost: [] },
+    ]) {
+      models[0] = model("opencode", known, { ...exact, ...override })
+      expect((await adapter.refresh()).models).toEqual([])
+    }
+  })
+
+  it("rechecks each anonymous model after refresh even when another exact model keeps the provider connected", async () => {
+    const names = ["mimo-v2.6-flash-free", "nemotron-3.5-lightning-free"]
+    const sdk = "@opencode/ai/providers/openai-compatible"
+    const settings = { baseURL: "https://opencode.ai/inference/openai/v1" }
+    const providers = [provider("opencode", { integrationID: "opencode", package: sdk, settings })]
+    const models = names.map(id => model("opencode", id, { package: sdk, cost: [{ input: 0, output: 0 }] }))
+    const fixture = contextFixture({ providers, models })
+    let latest = false
+    const context: NativeCatalogContext = { ...fixture, model: { list: async () => {
+      const response = await fixture.model.list()
+      return { ...response, data: response.data.map((row, index) => latest && index === 0 ? { ...row, canonical: `other/${row.id}` } : row) }
+    } } }
+    const adapter = createNativeCatalogAdapter({ context, readSharedCatalog: async () => { latest = true; return undefined },
+      readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }), readHealth: () => ({}) })
+    const result = await adapter.refresh()
+    expect(result.connectedProviders).toEqual(["opencode"])
+    expect(result.models.map(row => row.id)).toEqual([names[1]!])
+    expect(Object.keys(result.sources)).toEqual([`opencode/${names[1]}`])
+  })
+
+  it("keeps authenticated aliases and unknown rates independent of the anonymous binding", async () => {
+    const providers = [provider("opencode")]
+    const models = [model("opencode", "local-alias", { modelID: "other-model", canonical: "other/other-model", cost: [] })]
+    const adapter = createNativeCatalogAdapter({ context: contextFixture({ providers, models }),
+      readSharedCatalog: async () => undefined, fetchImpl: async () => new Response(null, { status: 404 }),
+      readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }), readHealth: () => ({}) })
+    const result = await adapter.refresh()
+    expect(result.models.map(row => [row.id, row.anonymousAccess, row.priceSource])).toEqual([["local-alias", undefined, "unknown"]])
+    expect(result.transportModelIDs["opencode/local-alias"]).toBe("other-model")
   })
   it("retains provider prices including known zero, and never treats a public rate as OAuth billing", async () => {
     const providers = [provider("openai", { package: "@ai-sdk/openai", settings: { baseURL: "https://api.openai.com/v1" } })]
