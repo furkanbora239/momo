@@ -1,5 +1,7 @@
 # src/features/local-translator/ — Prompt Translator
 
+> **Retained v1 feature:** Prompt translation is not registered by the native v2 entry. Native v2 does not restore the translator or its legacy message-transform bridge; update this guide only for compatibility-path maintenance.
+
 **Generated:** 2026-08-28 / updated 2026-09-01
 
 ## OVERVIEW

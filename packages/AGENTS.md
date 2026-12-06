@@ -1,5 +1,7 @@
 # packages/ - Monorepo Packages
 
+> Scope note (native v2): `omo-opencode` is the active OpenCode adapter, and its runtime entry is `src/index.ts`, which registers native agents, permissions, `momo_task`/`momo_consult`, catalog controls, and native MCP policy. The legacy `agents/`, `features/`, `hooks/`, `tools/`, and old CLI/TUI modules remain in-tree for maintenance or other adapters; do not describe them as the active OpenCode execution path. `omo-codex`, `omo-senpi`, `senpi-task`, and `omo-native` are retained adapters with separate launchers and QA.
+
 **Generated:** 2026-08-17 / 94e954721
 
 ## OVERVIEW
@@ -60,7 +62,7 @@ Each contains only a `bin/oh-my-opencode.js` launcher and a `package.json`. [`sc
 
 ## ADAPTERS
 
-- **`omo-opencode`** is the OpenCode Ultimate edition - the former root `src/`, moved here by the package layering refactor (100% git rename). It is the build entry for the main npm dist (`packages/omo-opencode/src/index.ts` → root `dist/`) and holds all 11 agents, ~55 hooks, native tools, features, and built-in MCPs. Full breakdown in [`packages/omo-opencode/src/AGENTS.md`](omo-opencode/src/AGENTS.md).
+- **`omo-opencode`** is the active OpenCode adapter - the former root `src/`, moved here by the package layering refactor (100% git rename). Its native build entry (`packages/omo-opencode/src/index.ts` → root `dist/`) installs owned native roles, permissions, native task/consult tools, catalog/routing, search fallback, and native MCP policy. Retained v1 agents/hooks/features/tools remain in-tree but are not registered by that entry. Full boundary guidance is in [`packages/omo-opencode/src/AGENTS.md`](omo-opencode/src/AGENTS.md).
 - **`omo-codex`** is the Codex CLI Light edition (vendored Codex plugin namespace `omo` + TS installer + telemetry); its live npm alias is `lazycodex-ai`, while `lazycodex` is the repository/bin identity and `code-yeongyu/lazycodex` is the marketplace repo; full layout in [`packages/omo-codex/AGENTS.md`](omo-codex/AGENTS.md) and the publish/deploy pipeline in the root [`AGENTS.md`](../AGENTS.md).
 - **`omo-senpi`** is the native Senpi TypeScript extension adapter. It builds one local-path Pi package at `packages/omo-senpi/plugin` with 18 components, the majors being `ultrawork`, `start-work-continuation`, `ulw-loop`, `comment-checker`, `telemetry`, `lsp`, `task` (the `task` component drives the `@oh-my-opencode/senpi-task` engine and reads `omo.json` via `@oh-my-opencode/omo-config-core`), `memory`, and `init-deep-advisor`. Rules are intentionally excluded because Senpi has builtin rules. V1 is local-path install only; do not describe npm, git, or marketplace distribution unless the implementation changes. Full breakdown in [`packages/omo-senpi/AGENTS.md`](omo-senpi/AGENTS.md).
 - **`pi-goal`** is the standalone Pi goal adapter: persistent `create_goal` / `get_goal` / `update_goal` tools, `/goal`, TUI status, and continuation prompts. It is not wired into OpenCode, Codex, or Senpi. See [`packages/pi-goal/AGENTS.md`](pi-goal/AGENTS.md).

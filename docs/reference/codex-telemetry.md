@@ -85,4 +85,4 @@ When telemetry is disabled, the PostHog client is a no-op and no telemetry netwo
 
 Telemetry is best effort. The Codex plugin telemetry hook exits successfully with no output when PostHog cannot be loaded, constructed, captured, or flushed, so Codex session startup is not blocked by telemetry failures.
 
-See also the [Privacy Policy](../legal/privacy-policy.md), [CLI reference](./cli.md#telemetry-and-opt-out), and [environment variable reference](./configuration.md#environment-variables).
+See also the [Privacy Policy](../legal/privacy-policy.md). The [opt-out variables](#opt-out) above apply to the Codex adapter; the [historical v1 CLI](../archive/opencode-v1/cli.md#telemetry-and-opt-out) and [environment variable reference](../archive/opencode-v1/configuration.md#environment-variables) describe the retained older OpenCode path.

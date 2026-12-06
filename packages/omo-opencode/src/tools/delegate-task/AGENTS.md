@@ -1,5 +1,7 @@
 # src/tools/delegate-task/ — Task Delegation Engine
 
+> **Retained v1 tool:** `task`/delegate-task is not registered by the native v2 entry. Native v2 task lifecycle is exposed as `momo_task` from `native-runtime/` and routed through `native-task/` + `native-routing/`; retain this guide for compatibility maintenance only.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

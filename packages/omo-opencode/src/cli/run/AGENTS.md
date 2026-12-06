@@ -1,12 +1,14 @@
-# src/cli/run/ — Non-Interactive Session Launcher
+# src/cli/run/ — Native launcher barrel and retained internals
+
+> **Current public path:** [`index.ts`](index.ts) re-exports [`../native-run/`](../native-run/), and `cli-program.ts` wires the public `oh-my-opencode run` command to this barrel. The `runner.ts`, `agent-resolver.ts` and other implementation files described below are retained old internals.
 
 **Generated:** 2026-05-15
 
 ## OVERVIEW
 
-37 files. Powers the `oh-my-opencode run <message>` command. Connects to OpenCode server, creates/resumes sessions, streams events, and polls for completion.
+The current public `run <message>` command uses `../native-run/`. The flow and file inventory below document the retained launcher implementation for maintenance of its remaining consumers; they do not describe current public behavior.
 
-## EXECUTION FLOW
+## RETAINED IMPLEMENTATION FLOW
 
 ```
 runner.ts
@@ -38,7 +40,7 @@ runner.ts
 | `json-output.ts` | JSON output mode (`--json` flag) |
 | `types.ts` | `RunOptions`, `RunResult`, `RunContext`, event payload types |
 
-## AGENT RESOLUTION PRIORITY
+## RETAINED AGENT RESOLUTION PRIORITY
 
 ```
 1. --agent CLI flag
@@ -47,7 +49,7 @@ runner.ts
 4. "sisyphus" (default)
 ```
 
-## COMPLETION DETECTION
+## RETAINED COMPLETION DETECTION
 
 Poll-based with two conditions:
 1. All todos marked completed (no pending/in_progress)

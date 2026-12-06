@@ -1,5 +1,7 @@
 # team-mode — Parallel Multi-Agent Coordination
 
+> **Retained v1 feature:** This opt-in team-mode adapter is not registered by the native v2 entry. Native v2 coordination uses `momo_task`/`momo_consult`, durable native task state, and role policy. Keep this guide for legacy maintenance and do not describe `team_*` as native v2 tools.
+
 **Generated:** 2026-05-15
 
 ## OVERVIEW

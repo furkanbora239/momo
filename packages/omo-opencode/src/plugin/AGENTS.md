@@ -1,5 +1,7 @@
 # src/plugin/ -- 12 OpenCode Hook Handlers + Hook Composition
 
+> **Legacy path:** This hook/plugin composition layer is retained v1 infrastructure. The active native v2 entry is [`../index.ts`](../index.ts), which registers native runtime tools and permissions directly; it does not call the hook composers documented below. Changes here require legacy-path QA and must not be presented as native v2 behavior.
+
 **Generated:** 2026-07-17 / 7d664b96b
 
 ## OVERVIEW
