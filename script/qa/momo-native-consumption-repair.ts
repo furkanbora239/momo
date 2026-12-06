@@ -124,7 +124,7 @@ async function poll(predicate: () => Promise<boolean>, timeout = 45000) {
   throw new Error("Timed out waiting for native proof")
 }
 const repository = createFileNativeTaskRepository(join(root, "tasks.json"))
-const runtime = () => createNativeSessionRuntime({ client, repository, resolveOwnedRole: () => "orchestrator", resolveOwnedAgentID: () => "momo-orchestrator", verifySessionOwner: async () => undefined,
+const runtime = () => createNativeSessionRuntime({ client, repository, hasDispatchForSession: async () => false, resolveOwnedRole: () => "orchestrator", resolveOwnedAgentID: () => "momo-orchestrator", verifySessionOwner: async () => undefined,
   onParentAnswer: async (taskID, questionID, answer) => {
     const current = await repository.get(taskID)
     if (!current?.sessionID) throw new Error("Native question lost its child")

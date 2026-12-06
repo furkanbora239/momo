@@ -1,9 +1,10 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { z } from "zod"
+import { nativeTaskCapabilities } from "./types"
 import type { NativeTask, NativeTaskRepository } from "./types"
 
-const modelSchema = z.object({ providerID: z.string().min(1), id: z.string().min(1) })
+const modelSchema = z.object({ providerID: z.string().min(1), id: z.string().min(1), variant: z.string().min(1).optional() })
 const roleSchema = z.enum(["orchestrator", "planner", "executor", "reviewer", "worker", "explore", "librarian", "research", "catalog-researcher", "advisor"])
 const candidateSchema = z.object({ role: roleSchema, model: modelSchema }).passthrough()
 const taskSchema = z.object({
@@ -15,6 +16,10 @@ const taskSchema = z.object({
   usage: z.object({ inputTokens: z.number(), outputTokens: z.number(), scope: z.literal("session_cumulative") }).optional(),
   usageError: z.string().optional(),
   state: z.enum(["awaiting_selection", "queued", "running", "waiting_question", "waiting_children", "succeeded", "failed", "cancelled", "interrupted"]),
+  firstPrompt: z.enum(["ready", "sending", "submitted"]).optional(),
+  resumePromptAttempt: z.number().int().positive().optional(),
+  outcomeStatus: z.enum(["pending", "recorded", "not_observed"]).optional(),
+  requiredContextLength: z.number().int().positive().optional(), requiredCapabilities: z.array(z.enum(nativeTaskCapabilities)).min(1).max(3).optional(),
   prompt: z.string(), scope: z.string().optional(), acceptance: z.string().optional(),
   createdAt: z.number(), updatedAt: z.number(), attempts: z.number().int().nonnegative(), progress: z.string().optional(),
   allocationGeneration: z.number().int().positive().optional(),

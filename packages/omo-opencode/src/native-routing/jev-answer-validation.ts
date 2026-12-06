@@ -1,5 +1,5 @@
 import { hasValidProbabilityMass } from "./probability-mass"
-import { candidateKey } from "./candidate-ranking"
+import { candidateKey, supportsAssignment } from "./candidate-ranking"
 import type { NativeCandidate, NativeJevAnswer } from "./types"
 
 export function isJevAnswer(value: unknown, candidates: readonly NativeCandidate[]): value is NativeJevAnswer {
@@ -16,8 +16,18 @@ export function isJevAnswer(value: unknown, candidates: readonly NativeCandidate
   if (!hasValidProbabilityMass(Object.values(probabilities)) || Object.keys(probabilities).some((key) => !allowedKeys.has(key))) return false
   const selectedKey = `${answer.role}|${model.providerID}/${model.id}`
   if (!allowedKeys.has(selectedKey) || typeof probabilities[selectedKey] !== "number") return false
+  const { providerID, id, variant } = model
+  if (variant !== undefined && (typeof variant !== "string" || !candidates.some(candidate =>
+    candidateKey(candidate.role, candidate.model) === selectedKey && supportsAssignment(candidate.facts, { providerID, id, variant })))) return false
   if (answer.lane !== undefined && answer.lane !== "direct" && answer.lane !== "department") return false
+  if (answer.probabilityScope !== undefined && answer.probabilityScope !== "finalists" && answer.probabilityScope !== "selected-role") return false
   if (answer.modelAdequacy !== undefined && answer.modelAdequacy !== "adequate" && answer.modelAdequacy !== "inadequate" && answer.modelAdequacy !== "unknown") return false
+  if (answer.prospectiveFit !== undefined) {
+    const fit = answer.prospectiveFit as Record<string, unknown> | null
+    if (!fit || ![fit.reportedConfidence, fit.adequateProbability, answer.rankingConfidence].every(
+      value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1,
+    ) || answer.confidence !== Math.min(Number(fit.reportedConfidence), Number(fit.adequateProbability))) return false
+  }
   if (answer.laneConfidence !== undefined && (typeof answer.laneConfidence !== "number" || !Number.isFinite(answer.laneConfidence) || answer.laneConfidence < 0 || answer.laneConfidence > 1)) return false
   if (answer.usage !== undefined) {
     if (!answer.usage || typeof answer.usage !== "object" || Array.isArray(answer.usage)) return false

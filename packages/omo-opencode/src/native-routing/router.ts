@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import type {
   NativeCandidate,
   NativeDispatchFact,
+  NativeHostRequest,
   NativeDecisionRecord,
   NativeJevAnswer,
   NativeJevRequest,
@@ -16,9 +17,9 @@ import type {
   NativeRouteResult,
   NativeRouterDeps,
 } from "./types"
-import { candidateFrom, rankUncertainCandidates, refKey, sameModel } from "./candidate-ranking"
+import { candidateFrom, rankUncertainCandidates, refKey, sameAssignment, sameModel, supportsAssignment } from "./candidate-ranking"
 import { isJevAnswer } from "./jev-answer-validation"
-import { nativeJevFailureAdmission, nativeJevFailureEvidence, nativeJevFailureNotSent } from "./jev-adapter"
+import { nativeJevFailureAdmission, nativeJevFailureEvidence, nativeJevFailureNotSent, nativeJevNoSelection } from "./jev-adapter"
 import { allowedRoles, validateInput } from "./role-policy"
 import { workerPriceCeiling, workerReplacementCandidates } from "./worker-replacement-policy"
 import { topologyFromFailure } from "./topology-failure"
@@ -29,6 +30,7 @@ const departmentRole = (role: NativeRole): boolean => role === "planner" || role
 export function createNativeRouter(deps: NativeRouterDeps) {
   const config = deps.config ?? {}
   const threshold = config.confidenceThreshold ?? 0.75
+  const prospective = deps.jev.requiresProspectiveFit === true
   const breakerLimit = config.breakerFailures ?? 3
   const breakerCooldownMs = config.breakerCooldownMs ?? 600_000
   const now = config.now ?? Date.now
@@ -93,8 +95,11 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
   async function snapshot(input: NativeRouteInput): Promise<NativeCandidate[]> {
     const revisionRole = input.revisionOfTaskID && input.sourceDecisionID ? byDecision.get(input.sourceDecisionID)?.selected?.role : undefined
-    const configuredRoles = activeRoles(input)
+    const allowed = activeRoles(input)
+    const installed = await deps.listOwnedRoles?.()
+    const configuredRoles = installed ? allowed.filter(role => installed.has(role)) : allowed
     const roles = revisionRole ? configuredRoles.filter(role => role === revisionRole) : configuredRoles
+    if (!roles.length) return []
     const advisorConsultation = input.kind === "consultation"
     if (advisorConsultation && advisorModels().length === 0) return []
     const catalogFacts = await deps.catalog.listAvailable()
@@ -121,7 +126,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return candidates
   }
 
-  async function checkTransport(expected: string | undefined, model: NativeModelRef, row?: NativeModelFacts) {
+  async function checkTransport(expected: string | undefined, model: NativeModelRef, row?: NativeModelFacts, host?: NativeHostRequest) {
     if (!isAssessedTransport(expected)) return transportUnavailable
     if (row) {
       const captured = deps.catalog.capturedTransport?.(row)
@@ -129,7 +134,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       if (captured !== expected) return transportChanged
     }
     let live: string | undefined
-    try { live = await deps.catalog.readTransport?.(model) }
+    try { live = await deps.catalog.readTransport?.(model, host) }
     catch { return transportUnavailable }
     if (!isAssessedTransport(live)) return transportUnavailable
     if (live !== expected) return transportChanged
@@ -169,7 +174,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return {
       decisionId,
       input,
-      allowedRoles: activeRoles(input),
+      allowedRoles: [...new Set(candidates.map(candidate => candidate.role))],
       candidates,
       knowledge: [...knownFacts.values()],
       outcomes,
@@ -299,6 +304,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
           const reason = await checkTransport(expected, finalist.model)
           if (reason) throw new NativeAssessedTransportError(reason)
           assessed = { candidate: finalist, transport: expected }
+          return expected
         } : undefined))
         rawResponse = audited.value
         billing = audited.receipt.usage
@@ -315,16 +321,17 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         const receipt = accountant.receipt(`routing:${decisionId}`)
         billing = receipt?.usage
         const notSent = receipt?.status === "not_sent" || !receipt && nativeJevFailureNotSent(failure)
-        if (!notSent && !nativeJevFailureAdmission(failure)) {
+        const judgment = nativeJevNoSelection(failure)
+        if (!notSent && !judgment && !nativeJevFailureAdmission(failure)) {
           consecutiveFailures += 1
           if (consecutiveFailures >= breakerLimit) openUntil = now() + breakerCooldownMs
           await persistBreaker()
         }
         const message = failure instanceof Error ? failure.message : String(failure)
         const bindingFailure = assessedTransportFailure(failure)
-        const baseReason = bindingFailure?.reason ?? (message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`)
+        const baseReason = judgment?.message ?? bindingFailure?.reason ?? (message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`)
         const recovered = topologyFromFailure(failure)
-        const lane = input.topology ?? recovered?.lane
+        const lane = input.topology ?? (!prospective && (recovered?.confidence ?? 0) >= threshold ? recovered?.lane : undefined)
         const topologyDecision = lane ? { lane, source: input.topology ? "caller" as const : "jev" as const, confidence: recovered?.confidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : recovered?.rationale } : undefined
         const live = await snapshot(input)
         const choices = lane ? live.filter(item => lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)) : live
@@ -353,11 +360,12 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       return { kind: "awaiting_selection", decisionId, reason: record.reason ?? "Jev unavailable", candidates: choices, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale ?? (input.kind === "task" && input.parentRole === "orchestrator" ? "Objective topology is unknown; caller must choose ownership." : undefined) }
     }
     const answer = jevResult.answer
-    const topology = input.topology ?? (input.parentRole === "orchestrator" && input.kind === "task" ? answer.lane : undefined)
+    const topology = input.topology ?? (!prospective && input.parentRole === "orchestrator" && input.kind === "task" &&
+      (answer.laneConfidence ?? answer.confidence) >= threshold ? answer.lane : undefined)
     const topologyDecision = topology ? { lane: topology, source: input.topology ? "caller" as const : "jev" as const, confidence: answer.laneConfidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : answer.topologyRationale } : undefined
     const refreshedCandidates = await snapshot(input)
     const topologyCandidates = topology ? refreshedCandidates.filter(item => topology === "department" ? departmentRole(item.role) : !departmentRole(item.role)) : refreshedCandidates
-    const candidate = topologyCandidates.find((item) => item.role === answer.role && sameModel(item.model, answer.model))
+    const candidate = topologyCandidates.find((item) => item.role === answer.role && sameModel(item.model, answer.model) && supportsAssignment(item.facts, answer.model))
     const decision = (status: NativeDecisionRecord["status"], reason?: string) => ({
       ...makeRecord(request, status, reason, answer, answer.probabilities), topologyDecision, assessedTransport: jevResult.assessedTransport,
       candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }],
@@ -371,30 +379,40 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
     const probabilities = answer.probabilities ?? {}
     const validConfidence = Number.isFinite(answer.confidence) && answer.confidence >= 0 && answer.confidence <= 1
-    const confidence = Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
+    const fit = answer.prospectiveFit
+    const confidence = prospective ? Math.min(fit?.reportedConfidence ?? NaN, fit?.adequateProbability ?? NaN)
+      : Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
+    const guard = prospective ? Math.max(0.75, threshold) : threshold
     const expectedLane = candidate && departmentRole(candidate.role) ? "department" : "direct"
     const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && activeRoles(input).includes(candidate.role) &&
       (input.requiredRole !== undefined ? answer.role === input.requiredRole : input.kind !== "consultation" ? answer.role !== "advisor" : answer.role === "advisor") &&
       answer.lane === expectedLane
-    const veto = answer.modelAdequacy !== undefined && answer.modelAdequacy !== "adequate"
+    const veto = (prospective || answer.modelAdequacy !== undefined) && answer.modelAdequacy !== "adequate"
     const bindingFailure = candidate && bindsTransport ? await checkTransport(jevResult.assessedTransport, candidate.model, candidate.facts) : undefined
     if (bindingFailure) {
       const record = { ...decision("awaiting_selection", bindingFailure), choiceCandidates: topologyCandidates }
       await setRecord(record)
       return routeResult(record)
     }
-    if (!decisionValid || veto || confidence < threshold) {
-      const uncertain = rankUncertainCandidates(topologyCandidates, probabilities)
-      const reason = !decisionValid ? "jev returned an ineligible candidate" : veto ? `jev task adequacy is ${answer.modelAdequacy}` : `jev confidence ${confidence.toFixed(3)} is below ${threshold}`
+    if (!decisionValid || veto || confidence < guard) {
+      // Finalist odds are conditional, not zero probabilities for unasked
+      // models/roles. Keep current eligible caller choices unscored.
+      const uncertain = answer.probabilityScope ? topologyCandidates : rankUncertainCandidates(topologyCandidates, probabilities)
+      const reason = !candidate ? "jev returned an ineligible candidate" : !decisionValid ? "jev returned an invalid assignment or missing fit evidence" :
+        veto ? `jev task adequacy is ${answer.modelAdequacy}` : `jev ${prospective ? "prospective fit " : ""}confidence ${confidence.toFixed(3)} is below ${guard}`
       const choices = uncertain.length ? uncertain : topologyCandidates.slice(0, 3)
       const record = { ...decision("awaiting_selection", reason), probabilities, choiceCandidates: choices }
       await setRecord(record)
       return { kind: "awaiting_selection", decisionId, reason, candidates: choices, topology, rationale: topologyDecision?.rationale }
     }
 
-    const record = { ...decision("selected"), probabilities, selected: { role: candidate.role, model: candidate.model, by: "jev" as const } }
+    const model = { ...candidate.model, ...(answer.model.variant === undefined ? {} : { variant: answer.model.variant }) }
+    const selectedTopology = input.parentRole === "orchestrator" && input.kind === "task" ? answer.lane : topology
+    const record = { ...decision("selected"),
+      topologyDecision: topologyDecision ?? (selectedTopology ? { lane: selectedTopology, source: "jev" as const, confidence, rationale: answer.topologyRationale } : undefined),
+      probabilities, selected: { role: candidate.role, model, by: "jev" as const } }
     await setRecord(record)
-    return { kind: "selected", decisionId, role: candidate.role, model: candidate.model, topology, rationale: topologyDecision?.rationale }
+    return { kind: "selected", decisionId, role: candidate.role, model, topology: selectedTopology, rationale: record.topologyDecision?.rationale }
   }
 
   async function select(decisionId: string, modelRef: NativeModelRef, role: NativeRole, callerSessionID: string): Promise<NativeRouteResult> {
@@ -419,7 +437,10 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         await setRecord(refreshed)
         return { kind: "awaiting_selection", decisionId, reason: refreshed.reason ?? "selection unavailable", candidates: choices, topology: refreshed.topologyDecision?.lane, rationale: refreshed.topologyDecision?.rationale }
       }
-      const selected = { ...record, candidateSnapshots: snapshots, status: "selected" as const, selected: { role, model: candidate.model, by: "caller" as const }, reason: undefined }
+      if (record.selected?.sessionId) return { kind: "unavailable", reason: "An existing child cannot be rebound" }
+      const topologyDecision = record.topologyDecision ?? (record.request.input.kind === "task" && record.request.input.parentRole === "orchestrator"
+        ? { lane: departmentRole(role) ? "department" as const : "direct" as const, source: "caller" as const } : undefined)
+      const selected = { ...record, topologyDecision, candidateSnapshots: snapshots, status: "selected" as const, selected: { role, model: candidate.model, by: "caller" as const }, reason: undefined }
       await setRecord(selected)
       return { kind: "selected", decisionId, role, model: candidate.model, topology: selected.topologyDecision?.lane, rationale: selected.topologyDecision?.rationale }
     })
@@ -448,7 +469,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       }
       const route = { ...origin.request.input, decisionId, sourceDecisionID: origin.decisionId, requiredRole: "worker" as const }
       const candidates = workerReplacementCandidates(origin, await snapshot(route), scope)
-      const candidate = candidates[0]
+      const candidate = candidates.find(row => !input.retryOriginal || supportsAssignment(row.facts, origin.selected!.model))
       if (!candidate) return {
         kind: "unavailable",
         reason: input.retryOriginal
@@ -456,58 +477,88 @@ export function createNativeRouter(deps: NativeRouterDeps) {
           : "No other available worker model in the active pool meets the original assignment's pricing and capability requirements.",
       }
       const request = { ...requestFor(route, decisionId, candidates, []), instructions: "Runtime continuity preserves the original role and price ceiling." }
+      const model = input.retryOriginal ? origin.selected.model : candidate.model
       await saveNew({
         ...makeRecord(request, "selected"),
         jevCallId: undefined,
         workerReplacementScope: scope,
-        selected: { role: "worker", model: candidate.model, by: "runtime" },
+        selected: { role: "worker", model, by: "runtime" },
       })
-      return { kind: "selected", decisionId, role: "worker", model: candidate.model }
+      return { kind: "selected", decisionId, role: "worker", model }
     })
   }
 
-  async function revalidateSelected(decisionId: string, callerSessionID: string, denied?: NativeAssessedTransportError): Promise<NativeRouteResult> {
+  async function revalidateSelected(decisionId: string, callerSessionID: string, denied?: NativeAssessedTransportError, unsentSessionID?: string): Promise<NativeRouteResult> {
     return exclusive(async () => {
       await ensureLoaded()
       const record = byDecision.get(decisionId)
       if (!record || record.request.input.parentSessionID !== callerSessionID) return { kind: "unavailable", reason: "caller does not own this routing decision" }
       if (record.status !== "selected" || !record.selected) return { kind: "unavailable", reason: "routing decision is not selected" }
-      const live = (await snapshot(record.request.input)).filter(item => record.topologyDecision?.lane === undefined || (record.topologyDecision.lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)))
-      const choices = eligibleForRecordedDecision(record, live)
+      const bound = record.selected.sessionId
+      const mayReopen = !bound || bound === unsentSessionID
+      const releaseLane = mayReopen && record.topologyDecision?.source === "jev" && !record.request.input.topology
+      const live = await snapshot(record.request.input)
+      const choices = eligibleForRecordedDecision(record, releaseLane ? live : live.filter(item => !record.topologyDecision ||
+        (record.topologyDecision.lane === "department") === departmentRole(item.role)))
       const snapshots = [...record.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "selection-revalidation" as const, candidates: choices }]
       const candidate = choices.find((item) => item.role === record.selected?.role && sameModel(item.model, record.selected.model))
-      const bindingFailure = candidate ? denied?.reason ?? await checkDecisionTransport(record, candidate.model, candidate.facts) : undefined
+      const bindingFailure = candidate ? denied?.reason ?? (!supportsAssignment(candidate.facts, record.selected.model) ? "selected effort is no longer supported" :
+        await checkDecisionTransport(record, candidate.model, candidate.facts)) : undefined
       if (candidate && !bindingFailure) {
         await setRecord({ ...record, candidateSnapshots: snapshots })
-        return { kind: "selected", decisionId, role: candidate.role, model: candidate.model, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale }
+        return { kind: "selected", decisionId, role: candidate.role, model: record.selected.model, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale }
       }
+      if (!mayReopen) return { kind: "unavailable", reason: "An existing child cannot be rebound" }
+      const reopened = { ...record, selected: undefined, topologyDecision: releaseLane ? undefined : record.topologyDecision }
       if (choices.length === 0) {
-        await setRecord({ ...record, status: "awaiting_selection", candidateSnapshots: snapshots, reason: "selected model is unavailable and no eligible models remain" })
+        await setRecord({ ...reopened, status: "awaiting_selection", candidateSnapshots: snapshots, reason: "selected model is unavailable and no eligible models remain" })
         return { kind: "unavailable", reason: "no eligible available models" }
       }
-      const refreshed = { ...record, status: "awaiting_selection" as const, candidateSnapshots: snapshots, choiceCandidates: choices,
+      const refreshed = { ...reopened, status: "awaiting_selection" as const, candidateSnapshots: snapshots, choiceCandidates: choices,
         reason: bindingFailure ?? "selected model is no longer available; choose from refreshed candidates" }
       await setRecord(refreshed)
       return { kind: "awaiting_selection", decisionId, reason: refreshed.reason, candidates: choices, topology: refreshed.topologyDecision?.lane, rationale: refreshed.topologyDecision?.rationale }
     })
   }
 
-  async function checkDecisionTransport(record: NativeDecisionRecord, model: NativeModelRef, row?: NativeModelFacts) {
-    if (record.selected?.by !== "jev" && record.workerReplacementScope !== "retry_original") return
+  async function checkDecisionTransport(record: NativeDecisionRecord, model: NativeModelRef, row?: NativeModelFacts, host?: NativeHostRequest) {
+    if (record.selected?.by !== "jev" && record.workerReplacementScope !== "retry_original") {
+      // Caller choices aren't pinned to an old Jev assessment. Where the
+      // current transport is observable, the actual host request must match it.
+      const current = host && row && deps.catalog.capturedTransport?.(row)
+      return current && isAssessedTransport(current) ? checkTransport(current, model, row, host) : undefined
+    }
     if (!bindsTransport && record.assessedTransport === undefined) return
     if (record.workerReplacementScope === "retry_original") {
       const origin = byDecision.get(record.request.input.sourceDecisionID ?? "")
       if (origin?.selected?.by !== "jev") return
-      return checkTransport(origin.assessedTransport, model, row)
+      return checkTransport(origin.assessedTransport, model, row, host)
     }
-    return checkTransport(record.assessedTransport, model, row)
+    return checkTransport(record.assessedTransport, model, row, host)
   }
 
-  async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef): Promise<void> {
+  async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef, role?: NativeRole,
+    launch?: { host?: NativeHostRequest; taskId: string; sessionId: string; continuation?: true;
+      requirements?: Pick<NativeRouteInput, "requiredContextLength" | "requiredCapabilities"> }): Promise<void> {
     await ensureLoaded()
     const record = byDecision.get(decisionId)
     if (!record?.selected || record.request.input.parentSessionID !== callerSessionID ||
-        !sameModel(record.selected.model, model) || record.status !== "selected") throw new Error("Native execution does not match the recorded model assignment")
+        !sameAssignment(record.selected.model, model) || (role !== undefined && record.selected.role !== role) ||
+        (record.status !== "selected" && !(launch?.continuation && record.status === "awaiting_selection"))) {
+      throw new Error("Native execution does not match the recorded role, model and effort assignment")
+    }
+    if (launch !== undefined) {
+      if (record.selected.taskId !== launch.taskId || record.selected.sessionId !== launch.sessionId) {
+        throw new Error("Native launch does not own the recorded dispatch receipt")
+      }
+      if (launch.requirements && (launch.requirements.requiredContextLength !== record.request.input.requiredContextLength ||
+          JSON.stringify(launch.requirements.requiredCapabilities ?? []) !== JSON.stringify(record.request.input.requiredCapabilities ?? []))) {
+        throw new Error("Native execution requirements do not match the recorded assignment")
+      }
+      await assertDispatchCandidate(record, record.selected.role, model, launch.host)
+      if (byDecision.get(decisionId) !== record) throw new Error("Native decision changed during execution admission")
+      return
+    }
     const reason = await checkDecisionTransport(record, model)
     if (reason) throw new NativeAssessedTransportError(reason)
   }
@@ -543,22 +594,31 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return origin ? workerReplacementCandidates(origin, live, record.workerReplacementScope) : []
   }
 
+  async function assertDispatchCandidate(record: NativeDecisionRecord, role: NativeRole, model: NativeModelRef, host?: NativeHostRequest): Promise<NativeCandidate> {
+    // Live routing constraints can change without affecting the transport fingerprint.
+    const fresh = eligibleForRecordedDecision(record, await snapshot(record.request.input))
+    const candidate = fresh.find(item => item.role === role && sameModel(item.model, model) && supportsAssignment(item.facts, model))
+    if (!candidate) {
+      if (record.topologyDecision?.source === "jev" && fresh.length && fresh.every(item => departmentRole(item.role) !== departmentRole(role))) throw new NativeAssessedTransportError("selected candidate is no longer available")
+      throw new Error("selected candidate is no longer available")
+    }
+    const bindingFailure = await checkDecisionTransport(record, model, candidate.facts, host)
+    if (bindingFailure) throw new NativeAssessedTransportError(bindingFailure)
+    return candidate
+  }
+
   async function recordDispatch(decisionId: string, dispatch: NativeDispatchFact, callerSessionID: string): Promise<void> {
     await exclusive(async () => {
       await ensureLoaded()
       const record = byDecision.get(decisionId)
       if (!record || record.request.input.parentSessionID !== callerSessionID) throw new Error("caller does not own this routing decision")
       if (record.status !== "selected") throw new Error("routing decision has no selected dispatch")
-      if (!record.selected || record.selected.role !== dispatch.role || !sameModel(record.selected.model, dispatch.model)) throw new Error("actual dispatch does not match the selected role and model")
+      if (!record.selected || record.selected.role !== dispatch.role || !sameAssignment(record.selected.model, dispatch.model)) throw new Error("actual dispatch does not match the selected role and model/effort")
       if (record.selected.taskId || record.selected.sessionId) {
         if (record.selected.taskId === dispatch.taskId && record.selected.sessionId === dispatch.sessionId) return
         throw new Error("routing decision is already assigned to another task or session")
       }
-      const fresh = eligibleForRecordedDecision(record, await snapshot(record.request.input))
-      const candidate = fresh.find(item => item.role === dispatch.role && sameModel(item.model, dispatch.model))
-      if (!candidate) throw new Error("selected candidate is no longer available")
-      const bindingFailure = await checkDecisionTransport(record, candidate.model, candidate.facts)
-      if (bindingFailure) throw new NativeAssessedTransportError(bindingFailure)
+      const candidate = await assertDispatchCandidate(record, dispatch.role, dispatch.model)
       await setRecord({
         ...record,
         workerPriceCeilingUsd: record.workerReplacementScope === undefined ? workerPriceCeiling(record, candidate) : undefined,

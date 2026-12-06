@@ -4,6 +4,10 @@ export const refKey = (model: NativeModelRef): string => `${model.providerID}/${
 export const candidateKey = (role: NativeRole, model: NativeModelRef): string => `${role}|${refKey(model)}`
 export const sameModel = (left: NativeModelRef, right: NativeModelRef): boolean =>
   left.providerID === right.providerID && left.id === right.id
+export const sameAssignment = (left: NativeModelRef, right: NativeModelRef): boolean =>
+  sameModel(left, right) && left.variant === right.variant
+export const supportsAssignment = (facts: NativeModelFacts, model: NativeModelRef): boolean =>
+  model.variant === undefined || facts.effortVariants?.includes(model.variant) === true
 
 export function candidateFrom(facts: NativeModelFacts, role: NativeRole, knowledge: NativeCandidate["knowledge"]): NativeCandidate {
   return { role, model: { providerID: facts.providerID, id: facts.id }, facts, knowledge }

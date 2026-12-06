@@ -9,7 +9,8 @@ import { NativeAssessedTransportError } from "../native-routing"
 import { transportChanged } from "../native-routing/assessed-transport"
 
 function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void,
-  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>) {
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>,
+  isRegisteredOwnedAgent?: (id: string) => Promise<boolean>, isUnconfiguredDefault?: () => Promise<boolean>) {
   const sessions = new Map<string, SessionInfo>()
   const forms = new Map<string, FormDetail>()
   const inbox = new Map<string, { id: string; sessionID: string; delivery: string }>()
@@ -19,6 +20,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
   let activeSessions: Record<string, { type: "running" }> = {}
   let contextMessages: SessionMessageInfo[] = []
   let messageError: Error | undefined
+  const dispatchedSessions = new Set<string>()
   const task: NativeTask = {
     id: "ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1",
     rootTaskID: "ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1",
@@ -118,14 +120,18 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
     sessions,
     forms,
     repository,
+    dispatchedSessions,
     runtime: createNativeSessionRuntime({
       client,
       repository,
+      hasDispatchForSession: async id => dispatchedSessions.has(id),
       resolveOwnedRole: (session) => session.agent === "orchestrator" ? "orchestrator" : session.agent === "worker" || session.agent === "momo-worker" ? "worker" : undefined,
       resolveOwnedAgentID: (role) => role === "worker" ? "momo-worker" : "momo-orchestrator",
       verifySessionOwner: async () => undefined,
       beforeModelRequest,
       beforeTaskTransport,
+      isRegisteredOwnedAgent,
+      isUnconfiguredDefault,
       onEvent: async (event) => {
         if (event.type !== "question.asked") return
         task.state = "waiting_question"
@@ -214,6 +220,163 @@ describe("native V2 session runtime", () => {
       location: { directory: "/workspace" },
     })
     expect((args.metadata as Record<string, unknown>).momoNativeTask).toMatchObject({ taskID: h.task.id, rootSessionID: "ses_root", role: "worker" })
+  })
+
+  it("only confirms the deterministic original user message in the task session", async () => {
+    const h = harness()
+    await h.runtime.start({ sessionID: h.task.sessionID!, prompt: h.task.prompt })
+    const { id } = h.calls.find(call => call.name === "prompt")!.input as { id: string }
+    for (const [messageID, type, confirmed] of [["another", "user", false], [id, "synthetic", false], [id, "user", true]] as const) {
+      h.setContext([{ id: messageID, type, text: h.task.prompt, time: { created: 1 } }])
+      expect(await h.runtime.hasOriginalPrompt!(h.task)).toBe(confirmed)
+    }
+  })
+
+  it("never uses the original attempt's proof or replays an ambiguous replacement continuation", async () => {
+    const h = harness(undefined, undefined, async () => {})
+    const sessionID = h.task.sessionID!
+    h.sessions.set(sessionID, { ...h.sessions.get(sessionID)!, model: h.task.model })
+    h.task.decisionId = "replacement-decision"
+    await h.runtime.start({ sessionID, prompt: h.task.prompt })
+    const original = (h.calls.at(-1)!.input as { id: string }).id
+    h.task.failedWorkerAttempt = { model: h.task.model!, sessionID: "old", decisionId: "old-decision", failureID: "rejected", reason: "rate_limit", failedAt: 1 }
+    h.task.replacementStart = "issued"
+    await h.runtime.start({ sessionID, prompt: h.task.prompt })
+    const replacement = (h.calls.at(-1)!.input as { id: string }).id
+    expect(replacement).not.toBe(original)
+    h.calls.length = 0
+    const user = (id: string): SessionMessageInfo => ({ id, type: "user", text: "work", time: { created: 1 } })
+    h.setContext([user(original)])
+    const resume = () => h.runtime.resume({ taskID: h.task.id, sessionID, persistAttempt: async attempt => { h.task.resumePromptAttempt = attempt } })
+    await expect(resume()).rejects.toThrow("requires evidence of the original prompt")
+    expect(h.task.resumePromptAttempt).toBeUndefined()
+    expect(h.calls).toHaveLength(0)
+    h.setContext([user(replacement)])
+    await resume()
+    const resumed = (h.calls.at(-1)!.input as { id: string }).id
+    expect(h.task.resumePromptAttempt).toBe(1)
+    h.task.attempts++
+    await expect(resume()).rejects.toThrow("no confirmed interruption")
+    h.inbox.set(resumed, { id: resumed, sessionID, delivery: "queue" })
+    await resume()
+    expect(h.calls.filter(call => call.name === "prompt")).toHaveLength(1)
+  })
+
+  it.each(["resume", "children", "answer", "form"] as const)("runs final receipt guard for %s without issuing a denied request", async action => {
+    let admitted = false
+    let checks = 0
+    const h = harness(undefined, undefined, async (_task, _model, initial?: boolean) => {
+      checks++
+      expect(initial).toBe(false)
+      if (!admitted) throw new Error("live route requirements not met")
+    })
+    const sessionID = h.task.sessionID!
+    h.sessions.set(sessionID, { ...h.sessions.get(sessionID)!, model: h.task.model })
+    h.task.decisionId = "decision"
+    h.task.firstPrompt = "submitted"
+    if (action === "form") h.forms.set("ses_child:form_child", makeForm("form_child", sessionID, "Question"))
+    const run = () => action === "resume" ? h.runtime.resume({ taskID: h.task.id, sessionID })
+      : action === "children" ? h.runtime.continueParent({ sessionID, taskID: h.task.id, message: "children ready" })
+      : h.runtime.answer({ sessionID, questionID: h.task.question!.id, answer: "Yes" })
+    await expect(run()).rejects.toThrow("live route requirements not met")
+    expect(h.calls).toHaveLength(0)
+    admitted = true
+    await run()
+    expect(checks).toBe(2)
+    expect(h.calls.filter(call => ["prompt", "synthetic", "form.reply"].includes(call.name))).toHaveLength(1)
+  })
+
+  it("gates host-owned generations only for positively managed sessions", async () => {
+    let checked = 0
+    let available = false
+    const h = harness(undefined, undefined, async () => {
+      checked++
+      if (!available) throw new Error("required capability disappeared")
+    })
+    h.task.decisionId = "decision"
+    h.task.firstPrompt = "submitted"
+    const child = { ...h.sessions.get("ses_child")!, model: h.task.model }
+    const event = { sessionID: child.id, agent: child.agent!, model: h.task.model! }
+    const root = h.sessions.get("ses_root")!
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: root.id }, async () => root)
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: "unrelated" }, async () => ({
+      ...child, id: "unrelated", metadata: undefined,
+    }))
+    expect(checked).toBe(0)
+    await expect(h.runtime.guardManagedGeneration(event, async () => { throw new Error("temporary session lookup failure") })).rejects.toThrow("temporary session lookup failure")
+    await expect(h.runtime.guardManagedGeneration({ ...event, model: { ...event.model, variant: "wrong" } }, async () => child)).rejects.toThrow("no matching active assignment")
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("required capability disappeared")
+    available = true
+    await h.runtime.guardManagedGeneration(event, async () => child)
+    expect(checked).toBe(2)
+  })
+
+  it("treats cold identity failures and superseded attempts as distinct from an unmanaged child", async () => {
+    const h = harness()
+    const child = { ...h.sessions.get("ses_child")!, metadata: undefined, model: h.task.model }
+    const event = { sessionID: child.id, agent: child.agent!, model: h.task.model! }
+    h.task.failedWorkerAttempt = { sessionID: child.id, model: event.model, decisionId: "old", failureID: "receipt", failedAt: 1, reason: "rate_limit" }
+    h.task.sessionID = "replacement"
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("Superseded")
+    h.repository.list = async () => { throw Error("unreadable task store") }
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("unreadable task store")
+    const root = h.sessions.get("ses_root")!
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: root.id }, async () => root)
+    await expect(h.runtime.guardManagedGeneration(event, async () => root)).rejects.toThrow("another session")
+    h.repository.list = async () => []
+    await expect(h.runtime.guardManagedGeneration(event, async () => { throw Error("missing host session") })).rejects.toThrow("missing host session")
+  })
+
+  it("blocks an unmarked child with a dispatch receipt but no task, without blocking an untracked sibling or root", async () => {
+    const h = harness()
+    h.repository.list = async () => []
+    const child = { ...h.sessions.get("ses_child")!, metadata: undefined, model: h.task.model }
+    h.dispatchedSessions.add(child.id)
+    const guard = (session: SessionInfo) => h.runtime.guardManagedGeneration({
+      sessionID: session.id, agent: session.agent!, model: session.model!,
+    }, async () => session)
+    await expect(guard(child)).rejects.toThrow("Native child ownership is ambiguous")
+    await guard({ ...child, id: "ses_unmanaged" })
+    await guard(h.sessions.get("ses_root")!)
+  })
+
+  it.each(["task", "session", "host"])("rejects %s drift across asynchronous host admission", async kind => {
+    const event = { sessionID: "ses_child", agent: "momo-worker", model: { providerID: "momo-qa", id: "momo-qa-model" }, baseURL: "https://one.invalid" }
+    const h = harness(undefined, undefined, async () => {
+      await Promise.resolve()
+      if (kind === "task") h.task.sessionID = "replacement"
+      if (kind === "session") h.sessions.set(event.sessionID, { ...h.sessions.get(event.sessionID)!, metadata: undefined })
+      if (kind === "host") event.baseURL = "https://two.invalid"
+    })
+    h.sessions.set(event.sessionID, { ...h.sessions.get(event.sessionID)!, model: event.model })
+    await expect(h.runtime.guardManagedGeneration(event, async () => h.sessions.get(event.sessionID)!)).rejects.toThrow("changed during admission")
+    expect(h.calls).toEqual([])
+  })
+
+  it("accepts a host default sentinel only without a configured override, never as an effort selection", async () => {
+    let unconfigured = true
+    const h = harness(undefined, undefined, async (_, model) => { expect(model.variant).toBeUndefined() }, undefined, async () => unconfigured)
+    const child = { ...h.sessions.get("ses_child")!, model: { ...h.task.model!, variant: "default" } }
+    const event = { sessionID: child.id, agent: child.agent!, model: child.model }
+    await h.runtime.guardManagedGeneration(event, async () => child)
+    unconfigured = false
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("assignment")
+    unconfigured = true
+    h.task.model = { ...h.task.model!, variant: "quick" }
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("assignment")
+  })
+
+  it("rejects a role that disappears after allocation and before the first prompt", async () => {
+    let registered = true
+    const h = harness(undefined, undefined, undefined, async () => registered)
+    const allocation = { taskID: h.task.id, rootSessionID: "ses_root", parentSessionID: "ses_root",
+      role: "worker" as const, model: h.task.model! }
+    const { sessionID } = await h.runtime.createSession(allocation)
+    h.task.sessionID = sessionID
+    registered = false
+    await expect(h.runtime.start({ sessionID, prompt: "Run the check" })).rejects.toThrow("no longer registered")
+    await expect(h.runtime.createSession(allocation)).rejects.toThrow("No installed momo agent")
+    expect(h.calls.map(call => call.name)).toEqual(["create"])
   })
 
   it("anchors a root objective to the latest genuine user turn, ignoring synthetic wakes", async () => {

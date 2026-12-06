@@ -1,23 +1,24 @@
 import { createNativeTaskID } from "./id"
 import { createHash } from "node:crypto"
 import { NativeAssessedTransportError } from "../native-routing"
-import { applyRoute, assertCanCreate, hasCapacity, routeInput, sameModel } from "./guards"
+import { applyRoute, assertCanCreate, hasCapacity, releaseUnstartedSession, routeInput, sameModel } from "./guards"
 import type {
   NativeTask,
   NativeTaskEngineOptions,
   NativeTaskKind,
+  NativeTaskRequirements,
   NativeObjective,
   NativeObjectiveContext,
 } from "./types"
 import { signalTaskChildrenDone } from "./events"
 import { markNativeExecutionFailurePending, observeNativeExecutionFailure } from "./failure-observation"
 import { errorText, isTerminal } from "./lifecycle"
-import { runNativeTask } from "./runner"
+import { confirmOriginalSubmission, runNativeTask } from "./runner"
 import { createNativeTaskControls } from "./task-controls"
 import { createWorkerContinuity } from "./worker-continuity"
 import { createNativeTaskLifecycle } from "./task-lifecycle"
 
-export type NativeTaskCreateInput = {
+export type NativeTaskCreateInput = NativeTaskRequirements & {
   prompt: string
   scope?: string
   acceptance?: string
@@ -56,7 +57,7 @@ function objectiveCapsule(objective: NativeObjective): NativeObjectiveContext {
 }
 
 function createRequestFingerprint(input: NativeTaskCreateInput): string {
-  return createHash("sha256").update(JSON.stringify({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: input.userTurn })).digest("hex")
+  return createHash("sha256").update(JSON.stringify({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, requiredContextLength: input.requiredContextLength, requiredCapabilities: input.requiredCapabilities, userTurn: input.userTurn })).digest("hex")
 }
 
 export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
@@ -168,6 +169,8 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   async function reviseLocked(input: { rootTaskID: string; callerSessionID: string; sourceTaskID: string; revisionKey: string; prompt: string; criterionIDs: string[] }): Promise<NativeTask> {
     const root = await get(input.rootTaskID)
     if (root.id !== root.rootTaskID || root.rootSessionID !== input.callerSessionID || !root.objective) throw new Error("Only the root session can revise its objective")
+    const caller = await options.runtime.resolveCaller(input.callerSessionID)
+    if (caller.role !== "orchestrator" || caller.rootSessionID !== root.rootSessionID) throw new Error("Revision requires the installed root orchestrator")
     const existing = (await options.repository.list()).find((task) => task.rootTaskID === root.id && task.revisionKey === input.revisionKey)
     if (existing) {
       if (existing.revisionEvidenceTaskID !== input.sourceTaskID || existing.prompt !== input.prompt || JSON.stringify(existing.criterionIDs) !== JSON.stringify(input.criterionIDs)) throw new Error("Revision key already belongs to another request")
@@ -190,12 +193,22 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       }
     }
     const revisionSequence = prior.reduce((max, task) => Math.max(max, task.revisionSequence ?? 0), 0) + 1
+    const inherited = [root, owner, source]
+    const joined = (field: "scope" | "acceptance") => [...new Set(inherited.flatMap(task => task[field] ?? []))].join("\n") || undefined
+    const context = Math.max(...inherited.map(task => task.requiredContextLength ?? 0))
+    const capabilities = [...new Set(inherited.flatMap(task => task.requiredCapabilities ?? []))]
+    const revision = {
+      prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task" as const, revisionEvidenceTaskID: source.id,
+      revisionKey: input.revisionKey, revisionSequence, criterionIDs: input.criterionIDs,
+      scope: joined("scope"), acceptance: joined("acceptance"), requiredContextLength: context || undefined,
+      requiredCapabilities: capabilities.length ? capabilities : undefined,
+    }
     if (owner.role === "worker" || owner.role === "explore" || owner.role === "librarian" || owner.role === "research") {
-      return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, revisionSequence, criterionIDs: input.criterionIDs, topology: "direct" })
+      return createTask({ ...revision, topology: "direct" })
     }
     if (owner.role !== "planner" && owner.role !== "executor" && owner.role !== "reviewer") throw new Error("No responsible role owns this revision")
     if (!owner.decisionId) throw new Error("Responsible department has no durable routing decision")
-    return createTask({ prompt: input.prompt, callerSessionID: input.callerSessionID, kind: "task", revisionOfTaskID: owner.id, revisionEvidenceTaskID: source.id, revisionKey: input.revisionKey, revisionSequence, criterionIDs: input.criterionIDs, topology: "department" }, undefined, owner.decisionId)
+    return createTask({ ...revision, revisionOfTaskID: owner.id, topology: "department" }, undefined, owner.decisionId)
   }
 
   async function createResearch(input: NativeTaskResearchInput): Promise<NativeTask> {
@@ -214,6 +227,9 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     const revisionSource = input.revisionOfTaskID || input.revisionEvidenceTaskID ? await get(input.revisionOfTaskID ?? input.revisionEvidenceTaskID ?? "") : undefined
     const objectiveRoot = revisionSource ? await get(revisionSource.rootTaskID) : parent ? await get(parent.rootTaskID) : undefined
     const parentRole = caller.role
+    if (revisionSource && (parentRole !== "orchestrator" || caller.rootSessionID !== objectiveRoot?.rootSessionID || input.callerSessionID !== caller.rootSessionID)) {
+      throw new Error("Revision assignment no longer belongs to the root orchestrator")
+    }
     if (caller.rootSessionID !== input.callerSessionID && parent === undefined) throw new Error("Inactive managed session cannot create a detached root task")
     if (parent !== undefined && (parent.role !== caller.role || parent.rootSessionID !== caller.rootSessionID)) {
       throw new Error("OpenCode session role or lineage does not match persisted task state")
@@ -242,11 +258,16 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     const timestamp = now()
     const objective: NativeObjective | undefined = kind === "task" && !parent && !revisionSource && !executor ? { text: input.userTurn?.text ?? input.objective?.text ?? input.prompt, criteria: [...(input.userTurn ? [{ id: "original_goal", text: input.userTurn.text }] : []), ...(input.objective?.criteria?.length ? input.objective.criteria : input.userTurn ? [] : [{ id: "completion", text: input.acceptance ?? input.prompt }])].map((item) => ({ ...item, verdict: "pending" as const })), constraints: input.objective?.constraints ?? [], options: input.objective?.options ?? [], phase: "active" } : undefined
     if (objective && new Set(objective.criteria.map((item) => item.id)).size !== objective.criteria.length) throw new Error("Objective criterion IDs must be unique")
+    const priorObjective = objectiveRoot?.objective
+    const inheritedObjective = priorObjective && {
+      ...objectiveCapsule(priorObjective),
+      ...(revisionSource ? { constraints: [...priorObjective.constraints] } : {}),
+    }
     const task: NativeTask = {
       id,
       rootTaskID: revisionSource?.rootTaskID ?? parent?.rootTaskID ?? id,
       ...(parent !== undefined || revisionSource !== undefined ? { parentTaskID: parent?.id ?? revisionSource?.id } : {}),
-      ...(objective ? { objective, objectiveContext: objectiveCapsule(objective) } : objectiveRoot?.objective ? { objectiveContext: objectiveCapsule(objectiveRoot.objective) } : {}),
+      ...(objective ? { objective, objectiveContext: objectiveCapsule(objective) } : { objectiveContext: inheritedObjective }),
       ...(input.topology !== undefined ? { topology: input.topology } : {}),
       ...(input.revisionOfTaskID ? { revisionOfTaskID: input.revisionOfTaskID } : {}),
       ...(input.revisionKey ? { revisionKey: input.revisionKey, revisionSequence: input.revisionSequence } : {}),
@@ -265,6 +286,8 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       decisionId: id,
       state: "queued",
       prompt: input.prompt,
+      requiredContextLength: input.requiredContextLength,
+      requiredCapabilities: input.requiredCapabilities,
       ...(input.scope !== undefined ? { scope: input.scope } : {}),
       ...(input.acceptance !== undefined ? { acceptance: input.acceptance } : {}),
       createdAt: timestamp,
@@ -347,6 +370,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
           save,
           now,
           onAllocated: task => recordDispatch(task, true),
+          requireDispatchReceipt: options.router.recordDispatch !== undefined,
           revalidateSelected: options.router.revalidateSelected,
           onResume: controls.resumeExecution,
           consumeInPlaceLease: (taskID) => inPlaceLeases.delete(taskID),
@@ -362,9 +386,29 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     await withTaskLock(taskID, async () => {
       const task = await get(taskID)
       if (task.state !== "queued" || task.decisionId === undefined) return
-      const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID)
+      // Resolve an ambiguous send before revalidation can rewrite its decision
+      // or offer reselection. Never treat that session as an empty allocation.
+      if (options.router.recordDispatch && task.sessionID && task.replacementStart !== "pending" &&
+          (!task.failedWorkerAttempt || options.runtime.hasOriginalPrompt) && task.firstPrompt !== "ready" && task.firstPrompt !== "submitted") {
+        try { await confirmOriginalSubmission(task, options.runtime) } catch (error) {
+          task.state = "failed"
+          task.result = task.error = errorText(error)
+          if (task.dispatchStatus !== "recorded") task.dispatchStatus = "launch_denied"
+          task.delivery = { status: "pending", attempts: 0 }
+          await save(task)
+          return
+        }
+        await save(task)
+      }
+      // Existing work cannot be rebound. Its final runtime admission checks
+      // the exact receipt against live eligibility without mutating the offer.
+      if (options.router.recordDispatch && options.runtime.hasOriginalPrompt && task.sessionID && task.firstPrompt === "submitted") {
+        valid = true
+        return
+      }
+      const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID, undefined, task.firstPrompt === "ready" ? task.sessionID : undefined)
       if (result === undefined) { valid = true; return }
-      if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model)) {
+      if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model) && result.model.variant === task.model?.variant) {
         if (task.sessionID === undefined) task.decisionId = result.decisionId
         await save(task)
         valid = true
@@ -382,6 +426,12 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
           task.error = "The replacement model is no longer available within the original assignment's price and policy bounds. Review the model pool before creating another task."
           task.result = task.error
           task.delivery = { status: "pending", attempts: 0 }
+          await save(task)
+          return
+        }
+        if (task.sessionID && task.firstPrompt === "ready" && result.kind !== "selected") {
+          releaseUnstartedSession(task)
+          applyRoute(task, result)
           await save(task)
           return
         }
@@ -509,27 +559,48 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
 
   async function recordDispatch(task: NativeTask, launch = false): Promise<void> {
     if (task.dispatchStatus === "recorded" || task.decisionId === undefined || task.sessionID === undefined || task.role === undefined || task.model === undefined) return
-    task.dispatchStatus = "pending"
+    const requiresReceipt = task.dispatchStatus === "launch_pending"
+    if (requiresReceipt && options.router.recordDispatch === undefined) return
+    if (!requiresReceipt) task.dispatchStatus = "pending"
     await save(task)
     try {
       await options.router.recordDispatch?.(task.decisionId, { taskId: task.id, sessionId: task.sessionID, role: task.role, model: task.model }, task.parentSessionID)
       task.dispatchStatus = "recorded"
+      task.dispatchError = undefined
       await save(task)
     } catch (error) {
       task.dispatchError = errorText(error)
+      if (requiresReceipt) {
+        task.dispatchStatus = "launch_pending"
+        throw error
+      }
       await save(task)
       if (launch && error instanceof NativeAssessedTransportError) throw error
     }
   }
 
   async function recordOutcome(task: NativeTask, state = task.state): Promise<void> {
-    if (task.state === "cancelled" || task.outcomeStatus === "recorded" || task.decisionId === undefined || task.role === undefined || task.model === undefined || !isTerminal(state)) return
+    if (task.state === "cancelled" || task.dispatchStatus === "launch_denied" || task.outcomeStatus === "recorded" ||
+      task.outcomeStatus === "not_observed" || task.decisionId === undefined || task.role === undefined || task.model === undefined || !isTerminal(state)) return
+    const needsRuntimeEvidence = Boolean(options.router.recordDispatch && options.runtime.hasOriginalPrompt)
+    if (needsRuntimeEvidence && (!task.sessionID || task.dispatchStatus !== "recorded")) {
+      task.outcomeStatus = "not_observed"
+      await save(task)
+      return
+    }
     if (task.sessionID !== undefined) {
       try {
         const inspection = await options.runtime.inspect(task.sessionID)
         if (inspection.usage !== undefined) task.usage = inspection.usage
+        if (needsRuntimeEvidence && (inspection.state !== state || inspection.modelRunObserved !== true ||
+            (task.firstPrompt !== "submitted" && !await options.runtime.hasOriginalPrompt?.(task)))) {
+          if (inspection.state !== "running") task.outcomeStatus = "not_observed"
+          await save(task)
+          return
+        }
       } catch (error) {
         task.usageError = errorText(error)
+        if (needsRuntimeEvidence) { await save(task); return }
       }
       if (task.usage !== undefined || task.usageError !== undefined) {
         await save(task)
@@ -559,7 +630,9 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
   }
 
   async function retryRouterRecords(task: NativeTask): Promise<void> {
-    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && task.dispatchStatus !== "recorded") await recordDispatch(task)
+    if (task.sessionID !== undefined && task.role !== undefined && task.model !== undefined && (task.dispatchStatus === undefined || task.dispatchStatus === "pending")) {
+      if (!options.router.recordDispatch || task.firstPrompt === "submitted" || await options.runtime.hasOriginalPrompt?.(task)) await recordDispatch(task)
+    }
     if (isTerminal(task.state) && task.outcomeStatus !== "recorded") await recordOutcome(task)
   }
 

@@ -17,7 +17,7 @@ import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "
 import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
 import { connectedNativeProviders, isNativeModelProviderConnected, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
-import { nativeRuntimeTransport } from "./runtime-transport"
+import { nativeRuntimeBinding, nativeTargetConfiguration, matchesHostRequest } from "./runtime-transport"
 
 export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions) {
   const now = options.now ?? Date.now
@@ -50,6 +50,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
       const provider = providers.find((item) => item.id === model.providerID)
       if (options.readSharedCatalog) return provider !== undefined && knownNativeAnonymousModel(provider, model)
+      if (model.id !== model.modelID) return false
       return provider !== undefined && isOfficialPublicProvider(provider, model) && published?.inputPricePerMillion === 0 && published.outputPricePerMillion === 0
     }).map((model) => ({ providerID: model.providerID, id: model.id }))
     const publicKeys = new Set(publicModels.map((model) => `${model.providerID}/${model.id}`))
@@ -107,27 +108,33 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       if (live?.authoritative && !liveRecord) continue
       const modelRef = { providerID: model.providerID, id: model.id }
       const state = activeByID.get(model.providerID)
+      const binding = state && nativeRuntimeBinding(state.provider, model)
       const oauth = state?.connection?.type === "credential" && state.connection.method === "oauth"
-      const metadata = publishedModels.get(`${model.providerID}/${model.id}`)
+      // These sources are keyed by the visible ID, not the exact deployment.
+      // An alias rebound to another offer cannot inherit their ability or price.
+      const rebound = model.id !== model.modelID
+      const metadata = rebound ? undefined : publishedModels.get(`${model.providerID}/${model.id}`)
       const published = oauth && metadata
         ? { ...metadata, inputPricePerMillion: undefined, outputPricePerMillion: undefined }
         : metadata
       const metadataPrice = published?.inputPricePerMillion !== undefined && published.outputPricePerMillion !== undefined
         ? { inputPerMillion: published.inputPricePerMillion, outputPerMillion: published.outputPricePerMillion, source: published.source }
         : undefined
-      const researchedPrice = options.readSharedCatalog ? undefined : knowledgeStore.readPrice(modelRef)
+      const researchedPrice = options.readSharedCatalog || rebound ? undefined : knowledgeStore.readPrice(modelRef)
       const publishedPrice = researchedPrice ?? metadataPrice
       const anonymousAccess = options.readSharedCatalog !== undefined && publicKeys.has(`${model.providerID}/${model.id}`)
       const price = anonymousAccess ? { source: "opencode.model.list" as const, verified: true }
         : researchedPrice ? { source: "provider" as const, verified: true }
         : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
-      const fact = oauth ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
+      const fact = oauth || (rebound && price.source !== "configuration") ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
         : nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
       const sharedFacts = sharedSnapshotFacts(sharedCatalog, model, state?.provider)
       const referencePrice = options.readSharedCatalog ? sharedFacts?.referencePrice : registryPrice(priceRegistry, model, state?.provider)
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
       const enriched = { ...fact, ...(anonymousAccess ? { anonymousAccess } : {}), ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
+        ...(binding && state ? { transportModelID: model.modelID, effortVariants: binding.efforts.map(option => option.id), effortOptions: binding.efforts,
+          targetConfiguration: nativeTargetConfiguration(state.provider, model, binding) } : {}),
         ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
       const row = policy ? { ...enriched, available: false } : enriched
       facts.push(row)
@@ -136,7 +143,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         const card = readBundledModelKnowledge(modelRef, { canonical: `${model.providerID}/${model.modelID}` })
         if (card) bootstrap.set(key, card)
       }
-      runtimeFacts.set(row, { transport: state && nativeRuntimeTransport(state.provider, model), card: bootstrap.get(key) })
+      runtimeFacts.set(row, { transport: binding?.transport, card: bootstrap.get(key) })
       transportModelIDs[key] = model.modelID
       sources[key] = liveRecord === undefined
         ? ["opencode.provider.list", "opencode.model.list"]
@@ -225,18 +232,29 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     return visible
   }
 
+  async function currentBinding(ref: NativeModelRef) {
+    // Do not reuse a public cache generation or an in-flight catalog refresh
+    // as proof of which transport the native alias currently resolves to.
+    const models = (await options.context.model.list()).data.filter(model =>
+      model.providerID === ref.providerID && model.id === ref.id)
+    const providers = (await options.context.provider.list()).data.filter(provider => provider.id === ref.providerID)
+    if (models.length !== 1 || providers.length !== 1 || !models[0]!.enabled ||
+        models[0]!.status === "deprecated" || providers[0]!.activation === "disabled") return
+    const binding = nativeRuntimeBinding(providers[0]!, models[0]!)
+    return binding && { binding, model: models[0]! }
+  }
+
   const catalog: NativeCatalog = {
     listAvailable: async () => (await refresh()).models,
     capturedTransport: row => runtimeFacts.get(row)?.transport,
-    async readTransport(ref) {
-      // Do not reuse a public cache generation or an in-flight catalog refresh
-      // as proof of which transport the native alias currently resolves to.
-      const models = (await options.context.model.list()).data.filter(model =>
-        model.providerID === ref.providerID && model.id === ref.id)
-      const providers = (await options.context.provider.list()).data.filter(provider => provider.id === ref.providerID)
-      if (models.length !== 1 || providers.length !== 1 || !models[0]!.enabled ||
-          models[0]!.status === "deprecated" || providers[0]!.activation === "disabled") return
-      return nativeRuntimeTransport(providers[0]!, models[0]!)
+    async readTransport(ref, host) {
+      const first = await currentBinding(ref)
+      if (!host || !first) return first?.binding.transport
+      if (!await matchesHostRequest(first.binding, first.model, ref.variant, host)) return
+      // Reading a streamed request body and resolving two registry resources
+      // are asynchronous. Reject observed movement; these are not atomic reads.
+      const last = await currentBinding(ref)
+      if (last?.binding.transport === first.binding.transport) return last.binding.transport
     },
   }
   const pool = {

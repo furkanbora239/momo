@@ -15,6 +15,8 @@ export type NativeTaskKind = "task" | "consultation"
 export interface NativeModelRef {
   readonly providerID: string
   readonly id: string
+  /** Exact OpenCode native variant when assigned for execution, not part of pool identity. */
+  readonly variant?: string
 }
 
 export interface NativeRouteInput {
@@ -48,6 +50,14 @@ export interface NativePublishedModelMetadata {
 }
 
 export interface NativeModelFacts extends NativeModelRef {
+  /** Public observations on the bound catalog row, not a liveness probe. */
+  readonly targetConfiguration?: {
+    readonly modelEnabled: boolean
+    readonly providerActivation: "auto" | "enabled" | "disabled"
+    readonly endpointScheme: "http" | "https"
+    readonly sdk?: string
+  }
+  readonly transportModelID?: string
   readonly displayName?: string
   readonly family?: string
   readonly canonical?: string
@@ -62,6 +72,9 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly outputPricePerMillion?: number
   readonly contextLength?: number
   readonly toolCall?: boolean
+  /** Only observed native variants with supported effort controls. Missing is unknown. */
+  readonly effortVariants?: readonly string[]
+  readonly effortOptions?: readonly import("../native-catalog/effort-variants").NativeEffortOption[]
   readonly inputModalities?: readonly string[]
   readonly outputModalities?: readonly string[]
   readonly capabilities?: readonly string[]
@@ -159,7 +172,11 @@ export interface NativeJevAnswer {
   readonly confidence: number
   /** On-demand task-specific veto, distinct from the conditional preference. */
   readonly modelAdequacy?: "adequate" | "inadequate" | "unknown"
+  readonly prospectiveFit?: { readonly reportedConfidence: number; readonly adequateProbability: number }
+  readonly rankingConfidence?: number
   readonly probabilities: Readonly<Record<string, number>>
+  /** The offered alternatives in the final question, not full-menu odds. */
+  readonly probabilityScope?: "finalists" | "selected-role"
   readonly rationale?: string
   readonly lane?: "direct" | "department"
   readonly laneConfidence?: number
@@ -174,10 +191,11 @@ export interface NativeJevBillingBinding {
 }
 
 export interface NativeJev {
+  readonly requiresProspectiveFit?: true
   readonly billingBinding?: NativeJevBillingBinding
   /** Catalog warmup runs before the routing paid-call queue is acquired. */
   prepare?(request: NativeJevRequest): Promise<void> | void
-  choose(request: NativeJevRequest, audit?: NativeJevCallAudit, beforeAssessment?: (candidate: NativeCandidate) => Promise<void>): Promise<NativeJevAnswer>
+  choose(request: NativeJevRequest, audit?: NativeJevCallAudit, beforeAssessment?: (candidate: NativeCandidate) => Promise<string | undefined>): Promise<NativeJevAnswer>
 }
 
 export interface NativeJevCallAudit {
@@ -206,12 +224,15 @@ export interface NativeJevHttpAttempt {
   readonly error?: string
 }
 
+/** Mutable V2 hook observations, never persisted. Not an immutable provider handle. */
+export interface NativeHostRequest { baseURL?: string; request?: Request }
+
 export interface NativeCatalog {
   listAvailable(): Promise<readonly NativeModelFacts[]> | readonly NativeModelFacts[]
   /** Private binding of the exact row used for routing; never a public catalog fact. */
   capturedTransport?(facts: NativeModelFacts): string | undefined
   /** Independently resolve the current native alias, without public cache data. */
-  readTransport?(model: NativeModelRef): Promise<string | undefined>
+  readTransport?(model: NativeModelRef, host?: NativeHostRequest): Promise<string | undefined>
 }
 
 export interface NativePool {
@@ -287,6 +308,8 @@ export interface NativeRouterConfig {
 }
 
 export interface NativeRouterDeps {
+  /** Current OpenCode registry intersected with the plugin-owned roles. */
+  readonly listOwnedRoles?: () => Promise<ReadonlySet<NativeRole>>
   /** Runtime-only proof of an owned discovery root; never accepted from tool arguments. */
   readonly authorizeCatalogResearch?: (input: NativeRouteInput) => Promise<boolean>
   readonly accountant?: import("./jev-accountant").NativeJevAccountant

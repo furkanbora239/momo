@@ -38,6 +38,9 @@ export async function handleNativeTaskEvent(
 
   switch (event.type) {
     case "execution.started":
+      // An allocation or receipt is not proof. Only the backend's original
+      // message confirms submission; if it isn't visible yet, recovery rechecks.
+      if (task.firstPrompt === "sending" && await deps.runtime.hasOriginalPrompt?.(task).catch(() => false)) task.firstPrompt = "submitted"
       task.state = "running"
       task.error = undefined
       break
@@ -52,7 +55,8 @@ export async function handleNativeTaskEvent(
       }
       break
     case "execution.failed":
-      if (await deps.observeWorkerRejection?.(task, event.error)) return
+      if (event.launchError) task.outcomeStatus = "not_observed"
+      else if (await deps.observeWorkerRejection?.(task, event.error)) return
       if (await hasOpenChildren(task, deps.repository)) {
         task.state = "waiting_children"
         task.executionOutcome = { state: "failed", error: event.error }
@@ -67,6 +71,7 @@ export async function handleNativeTaskEvent(
       break
     case "execution.interrupted":
       task.state = "interrupted"
+      if (event.error !== undefined) task.error = event.error
       break
     case "tool.started":
       task.toolStarted = true
@@ -110,9 +115,9 @@ export async function handleNativeTaskEvent(
       task.state = "waiting_children"
       break
   }
-  if (event.type === "execution.failed" && deps.onExecutionFailure) markNativeExecutionFailurePending(task, event.error)
+  if (event.type === "execution.failed" && !event.launchError && deps.onExecutionFailure) markNativeExecutionFailurePending(task, event.error)
   await deps.save(task)
-  if (event.type === "execution.failed") await observeNativeExecutionFailure(task, event.error, deps)
+  if (event.type === "execution.failed" && !event.launchError) await observeNativeExecutionFailure(task, event.error, deps)
 
 }
 

@@ -52,12 +52,23 @@ function setup() {
     removeAlternate() { alternateAvailable = false },
     advanceDuringOriginalSelection(ms: number) { originalSelection = () => { now += ms } },
     advanceDuringReplacementDispatch(ms: number) { dispatch = id => { if (id === "decision-b") now += ms } },
+    rejectReplacementDispatch() { dispatch = id => { if (id === "decision-b") throw new Error("replacement ledger rejected write") } },
     inspectWith(value: typeof inspection) { inspection = value },
     advanceClock(ms: number) { now += ms },
   }
 }
 
 const failedEvent: NativeTaskEvent = { type: "execution.failed", sessionID: "session-a", id: "reject-a", sequence: 7, error: rejection }
+
+test("the replacement guard refuses a second launch without a recorded dispatch", async () => {
+  const h = setup()
+  const task = await h.engine.create({ callerSessionID: "root", prompt: "Read the fixture" })
+  h.rejectReplacementDispatch()
+  await h.engine.onEvent(failedEvent)
+  expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", dispatchError: "replacement ledger rejected write",
+    error: expect.stringContaining("Replacement dispatch could not be recorded") })
+  expect(h.calls).toEqual(["session-a"])
+})
 
 test("recovery switches one durable task to a new worker session and drops late old-session events", async () => {
   const h = setup()
@@ -108,6 +119,21 @@ test("an ambiguous launch fails with inspection guidance and never reruns on res
   expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", attempts: 2, error: expect.stringContaining("launch could not be confirmed") })
   expect(h.calls).toEqual(["session-a", "session-b"])
   expect(h.runtime.resumes).toHaveLength(0)
+})
+
+test("an interrupted replacement without its original submission cannot send a generic continuation", async () => {
+  const h = setup()
+  const task = await h.engine.create({ callerSessionID: "root", prompt: "Read the fixture" })
+  await h.engine.onEvent(failedEvent)
+  const existing = (await h.repository.get(task.id))!
+  await h.repository.save({ ...existing, state: "interrupted" })
+  const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => false })
+  const restarted = createNativeTaskEngine({ ...h.options, runtime })
+  await restarted.reconcile()
+  expect(h.calls).toEqual(["session-a", "session-b"])
+  expect(runtime.resumes).toHaveLength(0)
+  expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", error: expect.stringContaining("unconfirmed") })
+  expect(h.outcomes).toEqual({ "decision-a": "failure" })
 })
 
 test("missing terminal evidence expires without a second execution", async () => {

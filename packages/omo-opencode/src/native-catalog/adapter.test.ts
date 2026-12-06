@@ -243,7 +243,7 @@ describe("native catalog adapter", () => {
     expect(await adapter.knowledge.get(ref)).toEqual(local)
     local = { ...local, source: "" }
     expect((await adapter.knowledge.get(ref)).source).toContain("huggingface.co")
-    expect(adapter.snapshot().models[0].inputPricePerMillion).toBe(0.2)
+    expect(adapter.snapshot().models[0].inputPricePerMillion).toBeUndefined()
   })
 
   it("rechecks provider toggles after a shared live refresh completes", async () => {
@@ -291,7 +291,7 @@ describe("native catalog adapter", () => {
     await adapter.refresh()
     const models = await adapter.catalog.listAvailable()
     expect(models.map((item) => `${item.providerID}/${item.id}`)).toEqual(["live/native-alias"])
-    expect(models[0]).toMatchObject({ inputPricePerMillion: 0.2, outputPricePerMillion: 1.1, contextLength: 64000, toolCall: true, inputModalities: ["text"], outputModalities: ["text"] })
+    expect(models[0]).toMatchObject({ priceSource: "unknown", priceCurrency: "unknown", contextLength: 64000, toolCall: true, inputModalities: ["text"], outputModalities: ["text"] })
     expect(adapter.snapshot().sources["live/native-alias"]).toEqual(["opencode.provider.list", "opencode.model.list", "provider.GET /models"])
     expect(adapter.snapshot().transportModelIDs["live/native-alias"]).toBe("transport-name")
     expect(adapter.snapshot().unregisteredLiveModels.live).toEqual(["live-only"])

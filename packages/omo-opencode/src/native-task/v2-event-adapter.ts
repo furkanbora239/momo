@@ -1,4 +1,5 @@
 import { nativeModelRejectionSummary } from "../native-catalog/model-continuity-evidence"
+import { nativeModelAdmissionDenial } from "./continuation"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { NativeTaskEvent } from "./types"
 
@@ -13,9 +14,13 @@ export function mapV2TaskEvent(event: OpenCodeEvent): NativeTaskEvent | undefine
       return { id: event.id, type: "execution.started", sessionID: event.data.sessionID, sequence: event.durable.seq }
     case "session.execution.succeeded":
       return { id: event.id, type: "execution.succeeded", sessionID: event.data.sessionID, sequence: event.durable.seq }
-    case "session.execution.failed":
+    case "session.execution.failed": {
+      const error = errorMessage(event.data.error)
+      const denial = nativeModelAdmissionDenial(error)
+      if (denial !== undefined) return { id: event.id, type: "execution.interrupted", sessionID: event.data.sessionID, sequence: event.durable.seq, error: denial }
       if (event.data.error.type === "aborted") return { id: event.id, type: "execution.interrupted", sessionID: event.data.sessionID, sequence: event.durable.seq }
-      return { id: event.id, type: "execution.failed", sessionID: event.data.sessionID, sequence: event.durable.seq, error: errorMessage(event.data.error) }
+      return { id: event.id, type: "execution.failed", sessionID: event.data.sessionID, sequence: event.durable.seq, error }
+    }
     case "session.execution.interrupted":
       return { id: event.id, type: "execution.interrupted", sessionID: event.data.sessionID, sequence: event.durable.seq }
     case "session.tool.input.started":

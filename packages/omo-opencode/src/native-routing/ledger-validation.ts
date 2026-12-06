@@ -11,7 +11,8 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
 function isModelRef(value: unknown): value is NativeModelRef {
-  return isObject(value) && typeof value.providerID === "string" && typeof value.id === "string"
+  return isObject(value) && typeof value.providerID === "string" && typeof value.id === "string" &&
+    (value.variant === undefined || typeof value.variant === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(value.variant))
 }
 
 function isModelFacts(value: unknown): value is NativeModelFacts {

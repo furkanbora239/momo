@@ -5,7 +5,8 @@ import { readNativeToolCapabilities } from "./tool-capabilities"
 import { taskToolView } from "./task-tool-brief"
 import { NativeJevAdmissionError } from "@oh-my-opencode/decision-core"
 import { nativeJevApiKey } from "./jev-credentials"
-import { createNativeModelAdmission } from "./model-admission"
+import { createNativeFitAccess } from "./fit-access"
+import { createNativeModelAdmission, createNativeTaskTransportAdmission } from "./model-admission"
 import { z } from "zod"
 import { createNativeModelPolicyHealth } from "../native-catalog/model-policy-health"
 import { createNativeModelPolicyObserver } from "./model-policy-observer"
@@ -17,6 +18,7 @@ import { createNativeCatalogAdapter, readNativeSharedCatalog } from "../native-c
 import { createNativeRouter, createJsonlNativeRouterStore, createNativeJevBackend } from "../native-routing"
 import { createFileNativeTaskRepository } from "../native-task"
 import { createNativeSessionRuntime } from "./session-runtime"
+import { registeredOwnedAgentIDs } from "./agents/owned-agents"
 import { mapV2TaskEvent } from "../native-task"
 import { nativeParentQuestionAllowed, nativeToolAllowed, ownedAgentID } from "./role-policy"
 import { projectNativeRoot } from "./user-data-paths"
@@ -87,12 +89,15 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       catalog.setAdvisorModels(models)
     },
   })
+  const registeredAgents = async () => registeredOwnedAgentIDs(activeOwnedIDs, (await ctx.agent.list()).data)
   const jev = createNativeJevBackend({
     session: "momo-native-routing",
     baseUrl: managerConfig.jev.base_url,
     model: managerConfig.jev.model,
     maxAttempts: managerConfig.jev.max_attempts,
+    confidenceThreshold: managerConfig.jev.confidence_threshold,
     beforeRequest: admission.beforeRoutingRequest,
+    fitAccess: createNativeFitAccess(() => ctx.tool.list()),
     async getApiKey() {
       await admission.assertManagerProvider()
       try { return await nativeJevApiKey(ctx, managerConfig.jev) }
@@ -101,6 +106,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   })
   const router = createNativeRouter({
     jev,
+    listOwnedRoles: async () => new Set([...await registeredAgents()].flatMap(id => roleByAgentID.get(id) ?? [])),
     ...catalog,
     store: routerStore,
     config: {
@@ -116,19 +122,28 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   const config = loadNativeRuntimeConfig(ctx.location.directory).background_task
   const client = await discoverNativeV2Client()
   let engine: NativeTaskEngine | undefined
+  const admitTransport = createNativeTaskTransportAdmission(router)
+  let recoveryFailed = false
+  function requireHealthyRecovery() {
+    if (recoveryFailed) throw new Error("Native recovery failed; restore task/session access and reload")
+  }
   const sessionRuntime = createNativeSessionRuntime({
     client,
     repository,
+    hasDispatchForSession: routerStore.hasDispatchForSession,
     beforeModelRequest: admission.beforeModelRequest,
-    beforeTaskTransport: async (task, model) => {
-      if (!task.decisionId) throw new Error("Native child task has no recorded routing decision")
-      await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model)
-    },
+    beforeTaskTransport: (...args) => { requireHealthyRecovery(); return admitTransport(...args) },
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,
     resolveOwnedAgentID: (role) => activeOwnedIDs.has(`momo-${role}`) ? `momo-${role}` : undefined,
+    isRegisteredOwnedAgent: async id => (await registeredAgents()).has(id),
+    async isUnconfiguredDefault(ref) {
+      const rows = (await ctx.model.list()).data.filter(row => row.providerID === ref.providerID && row.id === ref.id)
+      return rows.length === 1 && !rows[0]!.variants.some(variant => variant.id === "default")
+    },
     verifySessionOwner: async (session) => {
       const local = await ctx.session.get({ sessionID: session.id })
-      if (local.id !== session.id || local.projectID !== session.projectID || local.parentID !== session.parentID || local.agent !== session.agent || local.location.directory !== session.location.directory || modelReference(local) !== modelReference(session)) {
+      if (local.id !== session.id || local.projectID !== session.projectID || local.parentID !== session.parentID || local.agent !== session.agent || local.location.directory !== session.location.directory || modelReference(local) !== modelReference(session) ||
+          local.model?.variant !== session.model?.variant) {
         throw new Error("Discovered OpenCode service does not own this active plugin session")
       }
     },
@@ -140,6 +155,12 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       if (engine !== undefined) await engine.onEvent(event)
     },
   })
+  const generationGuard = await ctx.session.hook("model.request", event => sessionRuntime.guardManagedGeneration(
+    event, () => ctx.session.get({ sessionID: event.sessionID }),
+  ))
+  const httpGuard = await ctx.session.hook("http.request", event => sessionRuntime.guardManagedGeneration(
+    event, () => ctx.session.get({ sessionID: event.sessionID }),
+  ))
   const nativeEngine = createNativeTaskEngine({
     repository,
     router,
@@ -166,6 +187,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       description: "Ask the parent for an essential missing fact or decision. Include enough task context for the parent to answer. The current task waits and resumes with the answer.",
       input: z.strictObject({ prompt: z.string().trim().min(1).max(2000), options: z.array(z.string().trim().min(1).max(240)).max(8).optional() }),
       execute: async (input, tool) => {
+        requireHealthyRecovery()
         const role = activeOwnedIDs.has(tool.agent) ? ownedAgentID(tool.agent) : undefined
         if (role === undefined || !nativeParentQuestionAllowed(role)) throw new Error("This momo role cannot ask a parent")
         return response({ answer: await sessionRuntime.askParent(tool.sessionID, input.prompt, input.options, tool.signal) })
@@ -177,6 +199,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       description: "Manage native tasks and the original user objective. First use help for operations. Create preserves the genuine user turn before routing; judge evidence, revise deficiencies, then accept criteria. JSON STRING results: parse once. Use view: brief and await durable notifications after a bounded wait; follow nextActions and nextOffset.",
       input: taskDiscoveryInput,
       execute: async (rawInput, tool) => {
+        requireHealthyRecovery()
         const role = activeOwnedIDs.has(tool.agent) ? ownedAgentID(tool.agent) : undefined
         if (role === undefined || !nativeToolAllowed(role, "momo_task")) throw new Error("This momo role cannot create tasks")
         const input = taskInput.parse(rawInput)
@@ -187,7 +210,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
         }
         if (input.action === "list") return response(await listTasksForCaller(repository, tool.sessionID, "task", input))
         if (input.action === "create") {
-          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, topology: input.topology, userTurn: await sessionRuntime.currentUserTurn(tool.sessionID), callerSessionID: tool.sessionID, kind: "task" })
+          const created = await nativeEngine.create({ prompt: input.prompt, scope: input.scope, acceptance: input.acceptance, objective: input.objective, requiredContextLength: input.requiredContextLength, requiredCapabilities: input.requiredCapabilities, topology: input.topology, userTurn: await sessionRuntime.currentUserTurn(tool.sessionID), callerSessionID: tool.sessionID, kind: "task" })
           return response(taskToolView(input.waitMs === undefined ? created : await nativeEngine.wait(created.id, tool.sessionID, input.waitMs), input.view, tool.sessionID))
         }
         const task = await taskForCaller(repository, input.taskID, tool.sessionID, "task")
@@ -215,6 +238,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       description: "Consult another configured model for advice. First use action: capabilities to check availability, or help for the current contract. JSON STRING results: parse once. Use view: brief for monitoring. Workers may consult; advisors cannot. Managed tasks ask their parent for missing input through momo_ask_parent.",
       input: consultDiscoveryInput,
       execute: async (rawInput, tool) => {
+        requireHealthyRecovery()
         const role = activeOwnedIDs.has(tool.agent) ? ownedAgentID(tool.agent) : undefined
         if (role === undefined || !nativeToolAllowed(role, "momo_consult")) throw new Error("This momo role cannot consult an advisor")
         const input = consultInput.parse(rawInput)
@@ -267,6 +291,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       if (next.done) break
       const event = next.value
       eventQueue = eventQueue.then(async () => {
+        if (recoveryFailed) return
         const isFormEvent = event.type === "form.created" || event.type === "form.replied"
         const wasHandled = isFormEvent ? await sessionRuntime.onFormEvent(event) : false
         if (wasHandled) return
@@ -275,8 +300,14 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       }).catch((error: unknown) => console.warn("momo native event handling failed", error))
     }
   })()
-  await nativeEngine.reconcile()
+  // A cold store read can fail before the first host reissue. Keep the
+  // registered guards active, not a failed plugin with no admission hooks.
+  try { await nativeEngine.reconcile() } catch (error) {
+    recoveryFailed = true
+    console.warn("Native recovery failed; managed work suspended until reload", error)
+  }
   const watchdog = setInterval(() => {
+    if (recoveryFailed) return
     void Promise.all([nativeEngine.checkWatchdogs(), nativeEngine.retryDeliveries()]).catch((error: unknown) => console.warn("momo native task recovery failed", error))
   }, 30_000)
   return {
@@ -286,6 +317,8 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       clearInterval(watchdog)
       await iterator.return?.()
       await eventLoop
+      await httpGuard.dispose()
+      await generationGuard.dispose()
       await toolRegistration.dispose()
       await rpcRegistration.dispose()
       unregisterCatalog()
