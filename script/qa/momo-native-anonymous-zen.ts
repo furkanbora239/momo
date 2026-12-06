@@ -17,15 +17,20 @@ const modelID = "mimo-v2.6-flash-free"
 const retired = "momo-catalog-researcher"
 const retiredMarkdown = await readFile(`packages/omo-opencode/assets/native-agents/${retired}.md`, "utf8")
 const retiredSystem = retiredMarkdown.split(/^---$/m)[2]?.trim()
-const cases = mode === "stock" ? ["stock"] : ["stock", "exact", "endpoint", "transport", "canonical", "arbitrary", "upgrade", "unowned", "edited"]
+const cases = mode === "stock" ? ["stock"] : ["stock", "exact", "endpoint", "model-endpoint", "transport", "canonical", "provider-alias", "arbitrary", "authenticated", "upgrade", "unowned", "edited"]
 const receipt: Record<string, unknown> = {
   status: "failed", mode, sourceHEAD: sha, bundleSHA256: createHash("sha256").update(await readFile(entry)).digest("hex"),
   publicationProof: false, cases: [],
 }
 await mkdir(evidence, { recursive: true })
-let manifests = 0, unexpectedRequests = 0
+let manifests = 0, authenticatedLookups = 0, unexpectedRequests = 0
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-  if (new URL(request.url).pathname === "/manifest.json") manifests++
+  const path = new URL(request.url).pathname
+  if (path === "/manifest.json") manifests++
+  else if (path === "/zen-models" && request.headers.get("authorization") === "Bearer local-fixture-only") {
+    authenticatedLookups++
+    return Response.json({ data: [{ id: modelID }] })
+  }
   else unexpectedRequests++
   return new Response(null, { status: 503 })
 } })
@@ -55,16 +60,18 @@ globalThis.fetch=Object.assign((input,init)=>{
  const target=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
  if(target.href==='https://raw.githubusercontent.com/furkanbora239/momo-model-catalog/model-catalog-v1/manifest.json')
    return original(loopback+'/manifest.json',init);
+ if(stage==='authenticated'&&target.href==='https://opencode.ai/zen/v1/models')return original(loopback+'/zen-models',init);
  if(target.hostname==='127.0.0.1')return original(input,init);
  throw Error('QA blocked non-loopback request to '+target.origin);
 },{preconnect:original.preconnect});
 if(stage!=='stock') {
  await ctx.provider.transform(editor=>{
   for(const row of editor.list())editor.remove(row.provider.id);
-  editor.add({info:{id:'opencode',canonical:'opencode',integrationID:'opencode',name:'Zen fixture',activation:'enabled',
-    package:${JSON.stringify(packageName)},settings:{baseURL:stage==='endpoint'?'https://opencode.ai/zen/v1':'https://opencode.ai/inference/openai/v1'}},
+  editor.add({info:{id:'opencode',canonical:stage==='provider-alias'?'other':'opencode',integrationID:'opencode',name:'Zen fixture',activation:'enabled',
+    package:${JSON.stringify(packageName)},settings:{baseURL:['endpoint','authenticated'].includes(stage)?'https://opencode.ai/zen/v1':'https://opencode.ai/inference/openai/v1'}},
   models:[{id,modelID:id,providerID:'opencode',
     ...(stage==='transport'?{package:'aisdk:@ai-sdk/anthropic'}:{}),
+    ...(stage==='model-endpoint'?{settings:{baseURL:'https://opencode.ai/zen/v1'}}:{}),
     name:id,capabilities:{tools:true,input:['text'],output:['text']},variants:[],time:{released:0},
     cost:[{input:0,output:0,cache:{read:0,write:0}}],status:'active',enabled:true,limit:{context:32000,output:4096}}]});
  });
@@ -84,7 +91,15 @@ writeFileSync(${JSON.stringify(diagnostic)},JSON.stringify({
  connected:provider?.integrationID ? Boolean(await ctx.integration.connection.active(provider.integrationID)) : null,
  models:models.map(row=>({...layer(row),modelID:row.modelID,enabled:row.enabled,zeroPrice:row.cost.length>0&&row.cost.every(tier=>tier.input===0&&tier.output===0)}))
 }));
-const runtime=stage==='canonical'?Object.create(ctx,{model:{value:Object.create(ctx.model,{list:{value:modelList}})}}):ctx;
+let runtime=ctx;
+if(stage==='canonical')runtime=Object.create(ctx,{model:{value:Object.create(ctx.model,{list:{value:modelList}})}});
+if(stage==='authenticated'){
+ const connection=Object.create(ctx.integration.connection,{
+  active:{value:async id=>id==='opencode'?{type:'credential',id:'mocked-zen',label:'Local only',method:'key'}:undefined},
+  resolve:{value:async()=>({type:'key',key:'local-fixture-only'})}
+ });
+ runtime=Object.create(ctx,{integration:{value:Object.create(ctx.integration,{connection:{value:connection}})}});
+}
 return momo.setup(runtime);
 }};`)
       await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "opencode.json"), JSON.stringify({ plugins: [`file:${qa.plugin}`] }))
@@ -103,6 +118,11 @@ return momo.setup(runtime);
       assert.equal(registry.connected, false, "No integration credentials in this fixture")
       assert(registry.models.some((row: { id: string }) => row.id === assignedID), "Exercise a registered model")
       if (scenario === "canonical") assert.equal(registry.models[0].canonical, `anthropic/${modelID}`)
+      if (scenario === "provider-alias") assert.equal(registry.provider.canonical, "other")
+      if (scenario === "model-endpoint") {
+        assert.equal(registry.provider.baseURL, "https://opencode.ai/inference/openai/v1")
+        assert.equal(registry.models[0].baseURL, "https://opencode.ai/zen/v1")
+      }
       const response = await client.rpc.call({ rpcID: "momo.native", method: "catalogSnapshot", input: {}, location }) as {
         output: { snapshot: { connectedProviders: string[]; models: { providerID: string; id: string; anonymousAccess?: boolean; inputPricePerMillion?: number }[] } }
       }
@@ -114,9 +134,12 @@ return momo.setup(runtime);
         if (mode !== "stock") assert.equal(result.researcherVisible, mode === "before")
         continue
       }
-      const eligible: boolean = ["exact", "upgrade", "unowned", "edited"].includes(scenario) || mode === "before" && scenario !== "arbitrary"
-      assert.deepEqual(admitted, eligible ? [{ id: modelID, anonymousAccess: true, inputPricePerMillion: 0 }] : [])
-      assert.equal(connectedProviders.includes("opencode"), eligible)
+      const anonymous: boolean = ["exact", "upgrade", "unowned", "edited"].includes(scenario) ||
+        mode === "before" && ["endpoint", "model-endpoint", "transport", "canonical", "authenticated"].includes(scenario)
+      const authenticated = scenario === "authenticated"
+      assert.deepEqual(admitted, anonymous ? [{ id: modelID, anonymousAccess: true, inputPricePerMillion: 0 }] :
+        authenticated ? [{ id: modelID, anonymousAccess: undefined, inputPricePerMillion: undefined }] : [])
+      assert.equal(connectedProviders.includes("opencode"), anonymous || authenticated)
       assert.equal(result.researcherVisible, mode === "before" || scenario === "unowned" || scenario === "edited")
       if (scenario === "unowned") assert.equal(await readFile(agentFile, "utf8"), custom)
       if (scenario === "edited") {
@@ -141,9 +164,10 @@ return momo.setup(runtime);
   }
   assert(manifests > 0)
   assert.equal(unexpectedRequests, 0)
+  if (mode !== "stock") assert.equal(authenticatedLookups, 1)
   receipt.status = "passed"
 } finally {
   server.stop(true)
-  Object.assign(receipt, { manifests, unexpectedRequests })
+  Object.assign(receipt, { manifests, authenticatedLookups, unexpectedRequests })
   await writeFile(join(evidence, "receipt.json"), JSON.stringify(receipt, null, 2))
 }
