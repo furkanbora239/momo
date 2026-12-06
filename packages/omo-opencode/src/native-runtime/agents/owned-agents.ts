@@ -2,6 +2,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { getOpenCodeConfigDir } from "../../shared/opencode-config-dir"
+import { parseFrontmatter } from "../../shared/frontmatter"
 import orchestrator from "../../../assets/native-agents/momo-orchestrator.md" with { type: "text" }
 import planner from "../../../assets/native-agents/momo-planner.md" with { type: "text" }
 import executor from "../../../assets/native-agents/momo-executor.md" with { type: "text" }
@@ -101,6 +102,22 @@ export function installOwnedAgents(directory = agentDirectory()): OwnedAgentInst
 
 export function ownedAgentIds(): string[] {
   return [...definitions.keys()]
+}
+
+const ownedBodies = new Map([...definitions].map(([id, content]) => {
+  const parsed = parseFrontmatter<{ mode: string }>(content)
+  return [id, { system: parsed.body.trim(), mode: parsed.data.mode }] as const
+}))
+
+export function matchesOwnedAgent(agent: { id: string; system?: string; mode: string }): boolean {
+  const expected = ownedBodies.get(agent.id)
+  return expected !== undefined && agent.mode === expected.mode && agent.system?.trim() === expected.system
+}
+
+export function registeredOwnedAgentIDs(active: ReadonlySet<string>, agents: readonly Parameters<typeof matchesOwnedAgent>[0][]): ReadonlySet<string> {
+  const counts = new Map<string, number>()
+  for (const agent of agents) counts.set(agent.id, (counts.get(agent.id) ?? 0) + 1)
+  return new Set(agents.filter(agent => active.has(agent.id) && counts.get(agent.id) === 1 && matchesOwnedAgent(agent)).map(agent => agent.id))
 }
 
 export function agentRoleFromId(id: string): string | undefined {

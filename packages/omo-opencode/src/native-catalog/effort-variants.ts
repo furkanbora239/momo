@@ -1,47 +1,54 @@
-import type { ModelInfo } from "@opencode/client"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
 
-const levels = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
-const safeID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/
-const level = (value: unknown) => typeof value === "string" && levels.has(value)
-const object = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-
-function effortFields(value: unknown): [string, unknown][] | undefined {
-  if (value === undefined) return []
-  const fields = object(value)
-  if (!fields) return
-  const normalized: [string, unknown][] = []
-  for (const key of Object.keys(fields).sort()) {
-    const entry = fields[key]
-    if ((key === "reasoning_effort" || key === "reasoningEffort" || key === "effort") && level(entry)) normalized.push([key, entry])
-    else if (key === "reasoning") {
-      const reasoning = object(entry)
-      if (!reasoning || !level(reasoning.effort) || Object.keys(reasoning).some(field => field !== "effort" && field !== "summary") ||
-          (reasoning.summary !== undefined && (typeof reasoning.summary !== "string" || !["auto", "concise", "detailed"].includes(reasoning.summary)))) return
-      normalized.push([key, [reasoning.effort, reasoning.summary ?? null]])
-    } else if (key === "thinking") {
-      const thinking = object(entry)
-      if (!thinking || Object.keys(thinking).some(field => field !== "type" && field !== "budget_tokens") ||
-          typeof thinking.type !== "string" || !["adaptive", "enabled", "disabled"].includes(thinking.type) ||
-          (thinking.type === "enabled" ? typeof thinking.budget_tokens !== "number" || !Number.isSafeInteger(thinking.budget_tokens) || thinking.budget_tokens <= 0
-            : thinking.budget_tokens !== undefined)) return
-      normalized.push([key, [thinking.type, thinking.budget_tokens ?? null]])
-    } else return
-  }
-  return normalized
+const levels = ["none", "minimal", "low", "medium", "high", "xhigh"] as const
+type Level = typeof levels[number]
+export interface NativeEffortOption {
+  readonly id: string
+  readonly effective: { readonly control: "reasoningEffort"; readonly value: Level }
 }
 
-/** Select only explicit native variants with observable effort-only options.
- * Opaque aliases and variants that can override transport are not offered. */
-export function nativeEffortBindings(model: ModelInfo) {
+const safeID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/
+const maxEffortOptions = 12
+type ModelVariant = ModelInfo["variants"][number]
+type Mapping = { readonly layer: "body" | "settings"; readonly field: "reasoning_effort" | "reasoningEffort" }
+
+function effortMapping(provider: ProviderInfo, model: ModelInfo, endpoint: string): Mapping | undefined {
+  const sdk = model.package ?? provider.package
+  const overrides = [provider.settings?.baseURL, provider.settings?.baseUrl, model.settings?.baseURL, model.settings?.baseUrl]
+  if (overrides.some(url => url !== undefined && (typeof url !== "string" || url.replace(/\/+$/, "") !== endpoint))) return
+  if ([provider.settings?.transport, model.settings?.transport].some(value => value !== undefined && value !== "http")) return
+  // Pinned OpenCode SDK's native OpenAI handler lowers reasoningEffort into
+  // the Responses/Chat schema. A compatible raw body takes the other path:
+  // the SDK applies it as an HTTP body override, not a provider option.
+  if (sdk === "@opencode/ai/providers/openai" && endpoint === "https://api.openai.com/v1") {
+    return { layer: "settings", field: "reasoningEffort" }
+  }
+  if (sdk === "@opencode/ai/providers/openai-compatible" || sdk === "@opencode/ai/providers/openai/chat") {
+    return { layer: "body", field: "reasoning_effort" }
+  }
+}
+
+function verifyVariant(variant: ModelVariant, mapping: Mapping): NativeEffortOption | undefined {
+  if (!safeID.test(variant.id) || Object.keys(variant.headers ?? {}).length ||
+      Object.keys((mapping.layer === "body" ? variant.settings : variant.body) ?? {}).length) return
+  const options = variant[mapping.layer] as Record<string, unknown> | undefined
+  if (!options || Object.keys(options).length !== 1 || !Object.hasOwn(options, mapping.field)) return
+  const value = levels.find(level => level === options[mapping.field])
+  if (value === undefined) return
+  return { id: variant.id, effective: { control: "reasoningEffort", value } }
+}
+
+/** Resolve only an explicit, unambiguous mapping for this observable transport.
+ * This describes the control sent, not provider quality or billing. */
+export function nativeEffortBindings(provider: ProviderInfo, model: ModelInfo, endpoint: string): readonly NativeEffortOption[] {
   const variants = model.variants ?? []
+  const mapping = effortMapping(provider, model, endpoint.replace(/\/+$/, ""))
+  if (!mapping || variants.length > 64) return []
   const counts = new Map<string, number>()
   for (const { id } of variants) counts.set(id, (counts.get(id) ?? 0) + 1)
-  return variants.flatMap(variant => {
-    if (!safeID.test(variant.id) || counts.get(variant.id) !== 1 || Object.keys(variant.headers ?? {}).length) return []
-    const body = effortFields(variant.body)
-    const settings = effortFields(variant.settings)
-    if (!body || !settings || body.length + settings.length === 0) return []
-    return [{ id: variant.id, settings, body }]
-  }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const options = variants.flatMap(variant => {
+    const option = counts.get(variant.id) === 1 && verifyVariant(variant, mapping)
+    return option ? [option] : []
+  })
+  return options.length > maxEffortOptions ? [] : options.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 }

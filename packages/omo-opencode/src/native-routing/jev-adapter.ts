@@ -1,14 +1,14 @@
-import { nativeJevBillingBinding } from "./jev-billing-binding"
+import { nativeJevBillingBinding, sameNativeJevBinding } from "./jev-billing-binding"
 import { usageFromAttempts } from "./jev-http-usage"
 import { NativeJevUsageError, jevUsage } from "./jev-usage"
-import { NativeJevAdmissionError, createJevClient, type JevClient, type JevClientDeps, type PostJson } from "@oh-my-opencode/decision-core"
-import { NativeJevPartialTournamentError, selectNativeManager } from "./jev-manager-selection"
-import { NATIVE_JEV_MAX_ATTEMPTS, NATIVE_JEV_WIRE_BYTES } from "./jev-routing-wire"
+import { DecisionCoreError, NativeJevAdmissionError, createJevClient, type JevClient, type JevClientDeps, type JevQuestionSet, type PostJson } from "@oh-my-opencode/decision-core"
+import { NativeJevNoSelection, NativeJevPartialTournamentError, selectNativeManager } from "./jev-manager-selection"
+import { nativeJevWireFits, NATIVE_JEV_MAX_ATTEMPTS } from "./jev-routing-wire"
 import { NativeTopologyFailure } from "./topology-failure"
-import type { NativeCandidate, NativeJev, NativeJevAnswer, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
+import type { NativeCandidate, NativeJev, NativeJevAnswer, NativeJevBillingBinding, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
 
-export function createNativeJevAdapter(client: JevClient): NativeJev {
-  return { choose: (request, _audit, beforeAssessment) => selectNativeManager(client, "jev-1.13", request, beforeAssessment) }
+export function createNativeJevAdapter(client: JevClient, binding = nativeJevBillingBinding({})): NativeJev {
+  return { choose: (request, _audit, beforeAssessment) => selectNativeManager(client, binding, request, beforeAssessment) }
 }
 
 function parseResponseBody(text: string): unknown {
@@ -37,7 +37,14 @@ export class NativeJevRequestError extends Error {
 }
 
 export function nativeJevFailureEvidence(error: unknown): unknown {
-  return error instanceof NativeJevRequestError ? { httpAttempts: error.attempts, usage: error.usage, notSent: error.notSent, admissionDenied: error.admissionDenied } : undefined
+  const judgment = nativeJevNoSelection(error)
+  const outcome = judgment && { outcome: judgment.outcome, result: judgment.source }
+  return error instanceof NativeJevRequestError ? { httpAttempts: error.attempts, usage: error.usage, notSent: error.notSent, admissionDenied: error.admissionDenied, ...outcome } : outcome
+}
+
+export function nativeJevNoSelection(error: unknown): NativeJevNoSelection | undefined {
+  if (error instanceof NativeJevNoSelection) return error
+  if (error instanceof NativeJevRequestError || error instanceof NativeTopologyFailure) return nativeJevNoSelection(error.cause)
 }
 
 export function nativeJevFailureNotSent(error: unknown): boolean {
@@ -56,6 +63,7 @@ export function nativeJevFailureAdmission(error: unknown): boolean {
 export type NativeJevBackendDeps = JevClientDeps & {
   /** Called for each HTTP request, including later stages and retries. */
   readonly beforeRequest?: (request: NativeJevRequest) => Promise<void> | void
+  readonly confidenceThreshold?: number
 }
 
 function redactedHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
@@ -69,14 +77,16 @@ function createAuditedPostJson(
   attempts: NativeJevHttpAttempt[],
   beforeRequest: (() => Promise<void> | void) | undefined,
   audit?: NativeJevCallAudit,
-  routing?: boolean,
+  routing?: NativeJevBillingBinding,
 ): PostJson {
   return async (url, headers, body) => {
-    if (routing && (attempts.length >= NATIVE_JEV_MAX_ATTEMPTS || Buffer.byteLength(JSON.stringify(body)) > NATIVE_JEV_WIRE_BYTES)) {
+    const request = body as { model: string; state: string; questions: JevQuestionSet }
+    if (routing && (!sameNativeJevBinding(routing, { model: request.model, endpoint: url }) ||
+      attempts.length >= NATIVE_JEV_MAX_ATTEMPTS ||
+      !nativeJevWireFits(routing, request.state, request.questions, Buffer.byteLength(JSON.stringify(body))))) {
       throw new NativeJevAdmissionError("Jev routing HTTP attempt or serialized wire budget reached")
     }
     await beforeRequest?.()
-    const request = body as { model?: unknown }
     await audit?.beforeRequest(typeof request.model === "string" ? { model: request.model, endpoint: url } : undefined)
     const entry: { url: string; headers: Readonly<Record<string, string>>; requestBody: unknown; status?: number; responseBody?: unknown; error?: string } = {
       url,
@@ -107,8 +117,18 @@ function createAuditedPostJson(
     attempts.push(entry)
     // Storage failure after a paid response must not be caught as a second HTTP attempt.
     await audit?.recordAttempt(entry)
+    if (routing && result.status === 200 && truncatedReply(result.body)) {
+      throw new DecisionCoreError("http", "Truncated Jev reply", result.status)
+    }
     return result
   }
+}
+
+function truncatedReply(body: unknown): boolean {
+  if (typeof body === "string" || body === null || typeof body !== "object") return true
+  const raw = body as Record<string, unknown>
+  return raw.truncated === true || raw.status === "incomplete" || raw.incomplete_details != null ||
+    [raw.finish_reason, raw.stop_reason, raw.finishReason, raw.stopReason].some(reason => reason === "length" || reason === "max_tokens" || reason === "max_output_tokens")
 }
 
 /** Shared transport for routing and catalog classification. The audit owner persists
@@ -116,7 +136,7 @@ function createAuditedPostJson(
 export async function executeAuditedNativeJev<T>(
   deps: JevClientDeps,
   operation: (client: JevClient) => Promise<T>,
-  options: { readonly audit?: NativeJevCallAudit; readonly beforeRequest?: () => Promise<void> | void; readonly routing?: boolean } = {},
+  options: { readonly audit?: NativeJevCallAudit; readonly beforeRequest?: () => Promise<void> | void; readonly routing?: NativeJevBillingBinding } = {},
 ): Promise<{ readonly value: T; readonly usage: NativeJevAnswer["usage"]; readonly attempts: readonly NativeJevHttpAttempt[] }> {
   const attempts: NativeJevHttpAttempt[] = []
   const client = createJevClient({ ...deps, postJson: createAuditedPostJson(deps, attempts, options.beforeRequest, options.audit, options.routing) })
@@ -135,8 +155,8 @@ export function createNativeJevBackend(deps: NativeJevBackendDeps): NativeJev {
     async choose(request, audit, beforeAssessment) {
       let finalist: NativeCandidate | undefined
       const execution = await executeAuditedNativeJev({ ...deps, maxAttempts: Math.min(deps.maxAttempts ?? 2, 2), session: request.input.rootSessionID },
-        (client) => selectNativeManager(client, binding.model, request, candidate => { finalist = candidate }), {
-          audit, routing: true,
+        (client) => selectNativeManager(client, binding, request, candidate => { finalist = candidate }, deps.confidenceThreshold), {
+          audit, routing: binding,
           beforeRequest: async () => {
             await deps.beforeRequest?.(request)
             if (finalist) await beforeAssessment?.(finalist)

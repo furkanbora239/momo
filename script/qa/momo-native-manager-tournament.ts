@@ -17,7 +17,7 @@ const dispatches: { path: string; model: string; effort: unknown }[] = []
 const receipt: Record<string, unknown> = { mode, stages, dispatches, passed: false }
 const errorLog: string[] = []
 const marker = `NATIVE_MANAGER_DEPARTMENT_${mode}`
-const target = "reviewer|qa-worker/offer-61"
+const target = "offer-61"
 let rootCalled = false
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
   try {
@@ -31,17 +31,25 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
       assert.equal(Object.keys(body.questions).length, 1)
       const [stage, question] = Object.entries(body.questions)[0]!
       const choices = Object.keys(question.criteria)
+      const offers = stage === "candidate" ? choices.flatMap(id => {
+        const row = JSON.parse(question.criteria[id]!) as { model?: { providerID: string; id: string } }
+        return row.model ? [{ id, model: row.model }] : []
+      }) : []
       const bytes = Buffer.byteLength(raw)
       assert(bytes <= 16_384)
       assert(JSON.parse(body.state).brief.prompt.includes(marker))
-      assert(choices.length <= 60 && !raw.includes("offer-62"))
+      assert(offers.length <= 60 && !raw.includes("offer-62"))
       const selected = stage === "topology" ? "department" : stage === "role" ? "reviewer" : stage === "candidate" ?
-        choices.find(id => id.endsWith(target)) ?? choices[0]! : stage === "effort" ?
-          mode === "invalid-effort" ? "unsupported" : "high" : mode === "unknown-adequacy" ? "unknown" : "adequate"
-      if (stage === "candidate") assert(choices.every(id => id.includes("reviewer|qa-worker/offer-")))
-      if (stage === "effort") assert.deepEqual(choices.sort(), ["high", "low"])
-      stages.push({ stage, bytes, choices, selected })
-      return Response.json({ answers: { [stage]: { type: "choice", choice: selected, confidence: 0.99, probabilities: { [selected]: 1 } } },
+        offers.find(row => row.model.id === target)?.id ?? offers[0]!.id : stage === "effort" ?
+          mode === "invalid-effort" ? "unsupported" : "quick" : mode === "unknown-adequacy" ? "unknown" : "adequate"
+      if (stage === "candidate") assert(offers.every(({ model }) => model.providerID === "qa-worker" && model.id.startsWith("offer-")))
+      if (stage === "effort") {
+        assert.deepEqual([...choices].sort(), ["deep", "quick"])
+        assert.deepEqual(JSON.parse(question.criteria.quick!), { control: "reasoningEffort", value: "high" })
+      }
+      stages.push({ stage, bytes, choices: stage === "candidate" ? offers.map(row => row.model.id) : choices, selected })
+      const probabilities = Object.fromEntries([...new Set([...choices, selected])].map(id => [id, id === selected ? 1 : 0]))
+      return Response.json({ answers: { [stage]: { type: "choice", choice: selected, confidence: 0.99, probabilities } },
         usage: { input_tokens: 50, output_tokens: 5 } })
     }
     const body = JSON.parse(raw) as ContractRequest & { reasoning_effort?: string }
@@ -82,7 +90,7 @@ export default{id:'oh-my-openagent',async setup(ctx){
    const info={id:providerID,name:providerID,activation:'enabled',package:'@opencode/ai/providers/openai-compatible',settings:{baseURL:loop+'/'+path+'/v1',apiKey:'fixture-only'}};
    const models=ids.map(n=>({id:n==='root'?n:'offer-'+n,modelID:n==='root'?n:'deployment-'+n,
     providerID,name:n,enabled:true,status:'active',capabilities:{tools:true,input:['text'],output:['text']},
-    variants:n==='61'?[{id:'low',body:{reasoning_effort:'low'}},{id:'high',body:{reasoning_effort:'high'}},{id:'hidden',body:{model:'wrong'}}]:[],
+    variants:n==='61'?[{id:'deep',body:{reasoning_effort:'low'}},{id:'quick',body:{reasoning_effort:'high'}},{id:'hidden',body:{model:'wrong'}}]:[],
     time:{released:0},cost:[{input:1,output:2,cache:{read:0,write:0}}],limit:{context:32000,output:4096}}));
    editor.add({info,models});
   }
@@ -109,17 +117,25 @@ export default{id:'oh-my-openagent',async setup(ctx){
   const [task] = await until(tasks, rows => rows.length === 1 && ["succeeded", "failed", "awaiting_selection"].includes(rows[0]!.state), "terminal or parked task")
   assert(task)
   receipt.task = { state: task.state, role: task.role, model: task.model, sessionID: task.sessionID, error: task.error, result: task.result }
-  assert.deepEqual(stages.map(stage => stage.stage), ["topology", "role", "candidate", "candidate", "candidate", "effort", ...(mode === "invalid-effort" ? [] : ["modelAdequacy"])])
-  assert.deepEqual(stages.filter(stage => stage.stage === "candidate").map(stage => stage.choices.length), [60, 1, 2])
+  const candidateStages = stages.filter(stage => stage.stage === "candidate")
+  assert.deepEqual(stages.map(stage => stage.stage), ["topology", "role", ...candidateStages.map(() => "candidate"), "effort", ...(mode === "invalid-effort" ? [] : ["modelAdequacy"])])
+  const firstRound: string[] = []
+  let batch = 0
+  for (; firstRound.length < 61 && batch < candidateStages.length; batch++) firstRound.push(...candidateStages[batch]!.choices)
+  assert.equal(firstRound.length, 61)
+  assert.equal(new Set(firstRound).size, 61)
+  assert(batch > 1 && candidateStages.length > batch)
+  const finalistMenu = candidateStages.at(-1)!.choices
+  assert(finalistMenu.includes(target) && finalistMenu.length <= batch)
   if (mode === "positive") {
     assert.equal(task.state, "succeeded")
     assert.equal(task.role, "reviewer")
     assert.equal(task.model?.id, "offer-61")
-    assert.equal(task.model?.variant, "high")
+    assert.equal(task.model?.variant, "quick")
     assert(task.sessionID)
     const child = await client.session.get({ sessionID: task.sessionID })
     assert.equal(child.agent, "momo-reviewer")
-    assert.deepEqual(child.model, { providerID: "qa-worker", id: "offer-61", variant: "high" })
+    assert.deepEqual(child.model, { providerID: "qa-worker", id: "offer-61", variant: "quick" })
     assert.deepEqual(dispatches, [{ path: "/worker/v1/chat/completions", model: "deployment-61", effort: "high" }])
   } else {
     assert.equal(task.state, "awaiting_selection")

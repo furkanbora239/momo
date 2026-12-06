@@ -2,10 +2,13 @@ import { expect, test } from "bun:test"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import { createNativeCatalogAdapter, type NativeCatalogContext } from "../native-catalog"
 import type { NativeSharedCatalogReading } from "../native-catalog/shared-snapshot"
+import { nativeRuntimeBinding } from "../native-catalog/runtime-transport"
 import { createNativeTaskEngine } from "../native-task/engine"
 import { FakeNativeTaskRuntime, MemoryNativeTaskRepository } from "../native-task/testing"
 import { NativeAssessedTransportError, transportChanged, transportUnavailable } from "./assessed-transport"
 import { createNativeJevBackend } from "./jev-adapter"
+import type { JevQuestionSet } from "@oh-my-opencode/decision-core"
+import { wireChoice, wireRows } from "./jev-test-wire"
 import { parseNativeLedgerRecord } from "./ledger-validation"
 import { createNativeRouter } from "./router"
 import type { NativeDecisionRecord, NativeLedgerRecord, NativeRouteInput } from "./types"
@@ -55,11 +58,12 @@ function fixture() {
       exportLines: async () => records.map(row => JSON.stringify(row)) },
     jev: createNativeJevBackend({ session: "fixture", getApiKey: () => "never-persist-jev-token", maxAttempts: 1,
       async postJson(_url, _headers, body) {
-        const stage = Object.keys((body as { questions: object }).questions)[0]!
+        const { questions } = body as { questions: JevQuestionSet }
+        const stage = Object.keys(questions)[0]!
         stages.push(stage)
         changeAt?.(stage)
-        const choice = stage === "candidate" ? `worker|${alias.providerID}/${alias.id}` : stage === "role" ? "worker" : stage === "effort" ? "high" : "adequate"
-        return { status: 200, body: { answers: { [stage]: { type: "choice", choice, confidence: 0.95, probabilities: { [choice]: 1 } } },
+        const choice = stage === "candidate" ? wireRows(questions).find(([, row]) => row.model.id === alias.id)![0] : stage === "role" ? "worker" : stage === "effort" ? "quick" : "adequate"
+        return { status: 200, body: { answers: { [stage]: wireChoice(questions, stage, choice, 0.95) },
           usage: { input_tokens: 100, output_tokens: 1 } } }
       },
     }),
@@ -129,20 +133,52 @@ test("revoked admission stays ineligible, even with an exact transport", async (
 
 test("the native effort survives ledger reload and cannot be stripped or rebound", async () => {
   const f = fixture()
-  f.changeModel({ variants: [{ id: "high", body: { reasoning_effort: "high" } }, { id: "low", body: { reasoning_effort: "low" } }] })
+  f.changeProvider({ package: "@opencode/ai/providers/openai" })
+  f.changeModel({ variants: [{ id: "quick", settings: { reasoningEffort: "high" } }, { id: "deep", settings: { reasoningEffort: "low" } }] })
   const selected = await f.router.route(request)
-  const model = { ...alias, variant: "high" }
+  const model = { ...alias, variant: "quick" }
   expect(selected).toMatchObject({ kind: "selected", model })
   expect(f.stages).toEqual(["role", "candidate", "effort", "modelAdequacy"])
+  const evidence = f.latest().jevAnswer?.source as { httpAttempts: { requestBody: { state: string; questions: JevQuestionSet } }[] }
+  const effortQuestion = evidence.httpAttempts[2]?.requestBody.questions.effort
+  expect(effortQuestion?.type === "choice" && JSON.parse(effortQuestion.criteria.quick!)).toEqual({ control: "reasoningEffort", value: "high" })
+  expect(JSON.parse(evidence.httpAttempts[3]!.requestBody.state).selectedCandidate).toMatchObject({
+    transportModelID: "release-1", variant: "quick", effectiveEffort: { control: "reasoningEffort", value: "high" },
+  })
   expect(parseNativeLedgerRecord(f.latest())?.type).toBe("decision")
   const resumed = f.restart()
   expect(await resumed.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "selected", model })
   await expect(resumed.assertExecutionTransport(request.decisionId, "root", alias, "worker")).rejects.toThrow("role, model and effort")
   await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "explore")).rejects.toThrow("role, model and effort")
   await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "worker")).resolves.toBeUndefined()
-  f.changeModel({ variants: [{ id: "high", body: { reasoning_effort: "low" } }] })
+  f.changeModel({ variants: [{ id: "quick", settings: { reasoningEffort: "low" } }] })
   await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "worker")).rejects.toThrow(transportChanged)
   expect(await resumed.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "awaiting_selection", reason: transportChanged })
+})
+
+test("publishes no inferred or conflicting effort mapping and does not reuse an official settings mapping at a mirror", async () => {
+  const f = fixture()
+  f.changeProvider({ package: "@opencode/ai/providers/openai" })
+  const variants = [
+    { id: "high" }, { id: "wrong-body", body: { reasoning_effort: "high" } },
+    { id: "conflicted", settings: { reasoningEffort: "low" }, body: { reasoning_effort: "high" } },
+    { id: "double", settings: { reasoningEffort: "low", reasoning_effort: "high" } },
+    { id: "duplicate", settings: { reasoningEffort: "high" } }, { id: "duplicate", settings: { reasoningEffort: "low" } },
+    { id: "deep", settings: { reasoningEffort: "low" } },
+  ]
+  f.changeModel({ variants })
+  const current = async () => (await f.catalog.catalog.listAvailable()).find(row => row.id === alias.id)
+  expect((await current())?.effortOptions).toEqual([{ id: "deep", effective: { control: "reasoningEffort", value: "low" } }])
+  f.changeProvider({ settings: { baseURL: "https://mirror.invalid/v1" } })
+  expect((await current())?.effortOptions).toEqual([])
+})
+
+test("maps an explicit compatible HTTP body only on the bound route", () => {
+  const compatible = { ...provider, package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: "https://worker.invalid/v1" } }
+  const offer = { ...model, variants: [{ id: "quick", body: { reasoning_effort: "high" } }, { id: "hidden", body: { reasoning_effort: "high", model: "different" } },
+    { id: "strict", settings: { reasoningEffort: "high" } }] }
+  expect(nativeRuntimeBinding(compatible, offer)?.efforts).toEqual([{ id: "quick", effective: { control: "reasoningEffort", value: "high" } }])
+  expect(nativeRuntimeBinding(compatible, { ...offer, settings: { baseURL: "https://other-worker.invalid/v1" } })?.efforts).toEqual([])
 })
 
 test.each([

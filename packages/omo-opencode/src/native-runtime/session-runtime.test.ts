@@ -9,7 +9,8 @@ import { NativeAssessedTransportError } from "../native-routing"
 import { transportChanged } from "../native-routing/assessed-transport"
 
 function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void,
-  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>) {
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>,
+  isRegisteredOwnedAgent?: (id: string) => Promise<boolean>) {
   const sessions = new Map<string, SessionInfo>()
   const forms = new Map<string, FormDetail>()
   const inbox = new Map<string, { id: string; sessionID: string; delivery: string }>()
@@ -126,6 +127,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
       verifySessionOwner: async () => undefined,
       beforeModelRequest,
       beforeTaskTransport,
+      isRegisteredOwnedAgent,
       onEvent: async (event) => {
         if (event.type !== "question.asked") return
         task.state = "waiting_question"
@@ -214,6 +216,19 @@ describe("native V2 session runtime", () => {
       location: { directory: "/workspace" },
     })
     expect((args.metadata as Record<string, unknown>).momoNativeTask).toMatchObject({ taskID: h.task.id, rootSessionID: "ses_root", role: "worker" })
+  })
+
+  it("rejects a role that disappears after allocation and before the first prompt", async () => {
+    let registered = true
+    const h = harness(undefined, undefined, undefined, async () => registered)
+    const allocation = { taskID: h.task.id, rootSessionID: "ses_root", parentSessionID: "ses_root",
+      role: "worker" as const, model: h.task.model! }
+    const { sessionID } = await h.runtime.createSession(allocation)
+    h.task.sessionID = sessionID
+    registered = false
+    await expect(h.runtime.start({ sessionID, prompt: "Run the check" })).rejects.toThrow("no longer registered")
+    await expect(h.runtime.createSession(allocation)).rejects.toThrow("No installed momo agent")
+    expect(h.calls.map(call => call.name)).toEqual(["create"])
   })
 
   it("anchors a root objective to the latest genuine user turn, ignoring synthetic wakes", async () => {

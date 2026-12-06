@@ -17,6 +17,7 @@ import { createNativeCatalogAdapter, readNativeSharedCatalog } from "../native-c
 import { createNativeRouter, createJsonlNativeRouterStore, createNativeJevBackend } from "../native-routing"
 import { createFileNativeTaskRepository } from "../native-task"
 import { createNativeSessionRuntime } from "./session-runtime"
+import { registeredOwnedAgentIDs } from "./agents/owned-agents"
 import { mapV2TaskEvent } from "../native-task"
 import { nativeParentQuestionAllowed, nativeToolAllowed, ownedAgentID } from "./role-policy"
 import { projectNativeRoot } from "./user-data-paths"
@@ -87,11 +88,13 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       catalog.setAdvisorModels(models)
     },
   })
+  const registeredAgents = async () => registeredOwnedAgentIDs(activeOwnedIDs, (await ctx.agent.list()).data)
   const jev = createNativeJevBackend({
     session: "momo-native-routing",
     baseUrl: managerConfig.jev.base_url,
     model: managerConfig.jev.model,
     maxAttempts: managerConfig.jev.max_attempts,
+    confidenceThreshold: managerConfig.jev.confidence_threshold,
     beforeRequest: admission.beforeRoutingRequest,
     async getApiKey() {
       await admission.assertManagerProvider()
@@ -101,6 +104,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   })
   const router = createNativeRouter({
     jev,
+    listOwnedRoles: async () => new Set([...await registeredAgents()].flatMap(id => roleByAgentID.get(id) ?? [])),
     ...catalog,
     store: routerStore,
     config: {
@@ -126,6 +130,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     },
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,
     resolveOwnedAgentID: (role) => activeOwnedIDs.has(`momo-${role}`) ? `momo-${role}` : undefined,
+    isRegisteredOwnedAgent: async id => (await registeredAgents()).has(id),
     verifySessionOwner: async (session) => {
       const local = await ctx.session.get({ sessionID: session.id })
       if (local.id !== session.id || local.projectID !== session.projectID || local.parentID !== session.parentID || local.agent !== session.agent || local.location.directory !== session.location.directory || modelReference(local) !== modelReference(session) ||

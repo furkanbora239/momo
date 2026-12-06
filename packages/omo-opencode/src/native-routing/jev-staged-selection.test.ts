@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { createNativeJevBackend, NativeJevRequestError } from "./jev-adapter"
+import { createNativeJevBackend, nativeJevNoSelection, NativeJevRequestError } from "./jev-adapter"
 import { createNativeRouter } from "./router"
 import { topologyFromFailure } from "./topology-failure"
 import type { NativeCandidate, NativeJevHttpAttempt, NativeJevRequest, NativeLedgerRecord } from "./types"
 import { NativeJevAdmissionError, type JevQuestionSet } from "@oh-my-opencode/decision-core"
-import { NATIVE_JEV_WIRE_BYTES } from "./jev-routing-wire"
+import { nativeJevContext, nativeJevWireFits, NATIVE_JEV_WIRE_BYTES } from "./jev-routing-wire"
+import { wireRows, wireChoice } from "./jev-test-wire"
 
 function request(models: number, roles = ["planner", "executor", "reviewer", "worker", "explore", "librarian", "research", "catalog-researcher"] as NativeCandidate["role"][]): NativeJevRequest {
   const candidates = roles.flatMap((role) => Array.from({ length: models }, (_, index): NativeCandidate => {
@@ -24,13 +25,13 @@ function fixture(preferredRole: string, target: number, lowStage?: string, malfo
       const answers = Object.fromEntries(Object.entries(payload.questions).map(([name, question]) => {
         if (question.type !== "choice") throw new Error("expected choice")
         if (name === "modelAdequacy" && assess) return [name, assess(payload.state)]
-        const entries = Object.entries(question.criteria)
-        if (entries.length > 60) throw new Error(`Too many choices: ${entries.length}`)
+        const entries = wireRows(payload.questions)
+        if (entries.length > 60) throw new Error(`Too many offers: ${entries.length}`)
         let choice = name === "role" ? preferredRole : name === "topology" ? ["planner", "executor", "reviewer"].includes(preferredRole) ? "department" : "direct" : `worker|fixture/model-${target}`
-        if (name === "candidate") choice = entries.find(([key]) => key.endsWith(`${preferredRole}|fixture/model-${target}`))?.[0] ?? entries[0]![0]
+        if (name === "candidate") choice = entries.find(([, row]) => row.model.id === `model-${target}`)?.[0] ?? entries[0]![0]
         if (name === "modelAdequacy") choice = "adequate"
         if (name === malformedStage) choice = "outside-eligible-set"
-        return [name, { type: "choice", choice, confidence: name === lowStage ? 0.2 : 0.99, probabilities: { [choice]: 1 } }]
+        return [name, wireChoice(payload.questions, name, choice, name === lowStage ? 0.2 : 0.99)]
       }))
       return { status: 200, body: { answers, usage: { input_tokens: 100, output_tokens: 5 } } }
     },
@@ -56,17 +57,17 @@ describe("Jev choice boundary", () => {
       expect(answer.role).toBe(selectedRole)
       expect(answer.lane).toBe(selectedRole === "planner" ? "department" : "direct")
       expect(answer.confidence).toBe(0.99)
-      expect(answer.probabilities).toEqual({ [`${selectedRole}|fixture/model-${target}`]: 1 })
+      expect(answer.probabilities[`${selectedRole}|fixture/model-${target}`]).toBe(1)
       expect(calls.flatMap(call => Object.keys(call.questions)).filter(name => name === "modelAdequacy")).toEqual(["modelAdequacy"])
       expect(answer.usage?.inputTokens).toBe(calls.length * 100)
       expect(answer.usage?.costUsd).toBeCloseTo(calls.length * 0.0000042)
-      const sizes = calls.flatMap(call => call.questions.candidate?.type === "choice" ? [Object.keys(call.questions.candidate.criteria).length] : [])
+      const sizes = calls.flatMap(call => call.questions.candidate ? [wireRows(call.questions).length] : [])
       if (models === 60) expect(sizes).toEqual([60])
       if (models === 61) expect(sizes).toEqual([60, 1, 2])
-      const delivered = calls.flatMap(call => call.questions.candidate?.type === "choice" ? Object.entries(call.questions.candidate.criteria) : [])
-      expect(new Set(delivered.map(([key]) => key.split("|")[1])).size).toBe(models)
-      const row = delivered.find(([key]) => key.endsWith(`|fixture/model-${target}`))
-      expect(JSON.parse(row![1]).knowledge.summary).toBe(`facts-${target}`)
+      const delivered = calls.flatMap(call => wireRows(call.questions).map(([id, row]) => [id, row.model.id] as const))
+      expect(new Set(delivered.map(([, id]) => id)).size).toBe(models)
+      expect(new Set(delivered.map(([id]) => id)).size).toBe(delivered.length)
+      expect(delivered.every(([id]) => /^[a-z0-9]{8}$/.test(id))).toBe(true)
     })
   }
 
@@ -105,10 +106,11 @@ describe("Jev choice boundary", () => {
         const result = await router.route({ ...input.input, ...brief, topology: "direct" })
         const stages = calls.flatMap(call => Object.keys(call.questions))
         expect(stages).toEqual(models === 3 ? ["role", "candidate", "modelAdequacy"] : ["role", "candidate", "candidate", "candidate", "modelAdequacy"])
-        const target = `worker|fixture/model-${scenario.target}`
-        const preference = calls.at(-2)?.questions.candidate
+        const questions = calls.at(-2)!.questions
+        const preference = questions.candidate
         if (preference?.type !== "choice") throw new Error("missing candidate choice")
-        const row = JSON.parse(Object.entries(preference.criteria).find(([key]) => key.endsWith(target))![1])
+        const id = wireRows(questions).find(([, row]) => row.model.id === `model-${scenario.target}`)![0]
+        const row = JSON.parse(preference.criteria[id]!)
         expect(JSON.parse(calls.at(-1)!.state)).toMatchObject({ brief, role: "worker", selectedCandidate: row })
         expect(row.knowledge).toEqual(scenario.target === 0 ? undefined : expect.objectContaining({ summary: "supports scanned receipts" }))
         if (scenario.selected) expect(result).toMatchObject({ kind: "selected", role: "worker", model: { id: "model-1" }, topology: "direct" })
@@ -144,7 +146,7 @@ describe("Jev choice boundary", () => {
           const question = questions[stage]
           if (question?.type !== "choice") throw new Error("missing choices")
           const choice = Object.keys(question.criteria)[0]!
-          return { status: 200, body: { answers: { [stage]: { type: "choice", choice, confidence: 0.9, probabilities: { [choice]: 1 } } }, usage: { input_tokens: 100, output_tokens: 5 } } }
+          return { status: 200, body: { answers: { [stage]: wireChoice(questions, stage, choice, 0.9) }, usage: { input_tokens: 100, output_tokens: 5 } } }
         },
       })
       const fixtureRequest = request(count, ["worker"])
@@ -236,7 +238,7 @@ describe("Jev choice boundary", () => {
   test("only reported input tokens determine Jev cost regardless of output size", async () => {
     const costs: number[] = []
     for (const outputTokens of [1, 100_000_000]) {
-      const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1, postJson: async () => ({ status: 200, body: { answers: { candidate: { type: "choice", choice: "worker|fixture/model-0", confidence: 1, probabilities: { "worker|fixture/model-0": 1 } }, modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 123, output_tokens: outputTokens } } }) })
+      const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1, postJson: async (_url, _headers, body) => successfulReply(body, { input_tokens: 123, output_tokens: outputTokens }) })
       const selected = await backend.choose(request(1, ["worker"]))
       expect(selected.usage?.outputTokens).toBe(outputTokens * 2)
       expect(selected.usage?.costUsd).toBe(246 * 0.042 / 1_000_000)
@@ -256,7 +258,7 @@ describe("Jev choice boundary", () => {
   })
 
   test("unknown HTTP usage never becomes an invented zero bill", async () => {
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1, postJson: async () => ({ status: 200, body: { answers: { candidate: { type: "choice", choice: "worker|fixture/model-0", confidence: 1, probabilities: { "worker|fixture/model-0": 1 } }, modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } } } }) })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1, postJson: async (_url, _headers, body) => successfulReply(body) })
     const selected = await backend.choose(request(1, ["worker"]))
     expect(selected.usage?.costUsd).toBeUndefined()
     expect(selected.usage?.inputTokens).toBeUndefined()
@@ -312,15 +314,10 @@ test("noisy escaped multibyte facts trigger size-based recursive batching withou
   const { backend, calls } = fixture("worker", 49)
   const prompt = "Keep this objective intact.\n" + "a".repeat(5_600)
   expect((await backend.choose({ ...input, candidates, input: { ...input.input, prompt } })).model.id).toBe("model-49")
-  const menus = calls.flatMap(call => call.questions.candidate?.type === "choice" ? [Object.keys(call.questions.candidate.criteria)] : [])
-  const rounds = new Map<string, string[][]>()
-  for (const menu of menus) {
-    const round = menu[0]!.split(":")[1]!
-    rounds.set(round, [...(rounds.get(round) ?? []), menu])
-  }
-  expect(rounds.size).toBeGreaterThan(2)
-  expect(rounds.get("0")!.flat()).toHaveLength(50)
-  expect(new Set(rounds.get("0")!.flat()).size).toBe(50)
+  const menus = calls.flatMap(call => call.questions.candidate ? [wireRows(call.questions).map(([, row]) => row.model.id)] : [])
+  expect(menus.length).toBeGreaterThan(2)
+  const firstRound = menus.slice(0, menus.findIndex((_, i) => menus.slice(0, i + 1).flat().length === 50) + 1)
+  expect(new Set(firstRound.flat()).size).toBe(50)
   expect(menus.every(menu => menu.length < 60)).toBe(true)
   expect(calls.every(call => JSON.parse(call.state).brief.prompt === prompt)).toBe(true)
 })
@@ -340,14 +337,157 @@ test.each(["stale", "http"] as const)("a %s reply after a viable batch cannot di
   let stale = ""
   const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => undefined, maxAttempts: 9, retryDelaysMs: [0],
     postJson: async (_url, _headers, body) => {
-      const { questions } = body as { questions: { candidate: { criteria: Record<string, string> } } }
+      const { questions } = body as { questions: JevQuestionSet }
       attempts++
-      if (attempts === 1) stale = Object.keys(questions.candidate.criteria)[0]!
+      if (attempts === 1) stale = wireRows(questions)[0]![0]
       else if (mode === "http") return { status: 529, body: {} }
-      return { status: 200, body: { answers: { candidate: { type: "choice", confidence: 0.99, choice: stale, probabilities: { [stale]: 1 } } },
+      return { status: 200, body: { answers: { candidate: wireChoice(questions, "candidate", stale, 0.99) },
         usage: { input_tokens: 20, output_tokens: 2 } } }
     },
   })
   await expect(backend.choose(request(61, ["worker"]))).rejects.toThrow("Incomplete Jev tournament (round 1, batch 2/2)")
   expect(attempts).toBe(mode === "stale" ? 2 : 3)
+})
+
+function successfulReply(body: unknown, usage?: { input_tokens: number; output_tokens: number }) {
+  const { questions } = body as { questions: JevQuestionSet }
+  const stage = Object.keys(questions)[0]!
+  const selected = stage === "candidate" ? wireRows(questions)[0]![0] : "adequate"
+  return { status: 200, body: { answers: { [stage]: wireChoice(questions, stage, selected) }, usage } }
+}
+
+function syntheticTournament(modes: readonly ("nominate" | "no-viable" | "unresolved" | "weak-no-viable" | "weak-nominee")[],
+  assess: "adequate" | "unknown" | "inadequate" = "adequate") {
+  let candidateCalls = 0
+  const sizes: number[] = []
+  const assessed: string[] = []
+  const backend = createNativeJevBackend({
+    model: "jev-1.13-free", session: "fixture", getApiKey: () => undefined, maxAttempts: 1,
+    async postJson(url, _headers, body) {
+      const { model, state, questions } = body as { model: string; state: string; questions: JevQuestionSet }
+      expect(Object.keys(body as object).sort()).toEqual(["model", "questions", "state"])
+      expect(nativeJevWireFits({ model, endpoint: url }, state, questions)).toBe(true)
+      if (questions.candidate?.type !== "choice") {
+        assessed.push(JSON.parse(state).selectedCandidate.model.id)
+        return { status: 200, body: { answers: { modelAdequacy: wireChoice(questions, "modelAdequacy", assess) } } }
+      }
+      const rows = wireRows(questions)
+      const mode = modes[candidateCalls++] ?? "nominate"
+      sizes.push(rows.length)
+      const supported = rows.find(([, row]) => (row as Record<string, unknown>).knowledge !== undefined)
+      const target = mode === "nominate" || mode === "weak-nominee" ? (supported ?? rows[0])?.[0]
+        : Object.entries(questions.candidate.criteria).find(([, raw]) => JSON.parse(raw).outcome === (mode === "weak-no-viable" ? "no-viable" : mode))?.[0]
+      if (target === undefined) throw new Error("missing tournament fixture option")
+      return { status: 200, body: { answers: { candidate: wireChoice(questions, "candidate", target, mode.startsWith("weak") ? 0.3 : 0.97) } } }
+    },
+  })
+  return { backend, sizes, assessed }
+}
+
+test("a supported empty batch contributes no nominee or confidence penalty", async () => {
+  const { backend, sizes, assessed } = syntheticTournament(["no-viable", "nominate"])
+  const answer = await backend.choose(request(61, ["worker"]))
+  expect(sizes).toEqual([60, 1, 1])
+  expect(assessed).toEqual(["model-9"])
+  expect(answer).toMatchObject({ confidence: 0.97, modelAdequacy: "adequate", probabilityScope: "finalists",
+    probabilities: { "worker|fixture/model-9": 1 } })
+})
+
+test("confidence is measured only on the selected path; excluded or losing alternatives are not negative odds", async () => {
+  const { backend, sizes } = syntheticTournament(["nominate", "weak-nominee", "nominate"])
+  const answer = await backend.choose(request(61, ["worker"]))
+  expect(sizes).toEqual([60, 1, 2])
+  expect(answer.confidence).toBe(0.97)
+  expect(Object.keys(answer.probabilities)).toHaveLength(2)
+  const weak = syntheticTournament(["weak-nominee", "nominate", "nominate"])
+  expect((await weak.backend.choose(request(61, ["worker"]))).confidence).toBe(0.3)
+})
+
+test.each([
+  [["no-viable", "no-viable"], "no-viable", [60, 1]],
+  [["unresolved"], "unresolved", [60]],
+  [["nominate", "weak-no-viable"], "unresolved", [60, 1]],
+  [["nominate", "unresolved"], "unresolved", [60, 1]],
+] as const)("%j: zero winners and unresolved partials are explicit semantic outcomes", async (modes, outcome, expected) => {
+  const { backend, sizes, assessed } = syntheticTournament(modes)
+  let failure: unknown
+  try { await backend.choose(request(61, ["worker"])) } catch (error) { failure = error }
+  expect(nativeJevNoSelection(failure)?.outcome).toBe(outcome)
+  expect(sizes).toEqual([...expected])
+  expect(assessed).toEqual([])
+})
+
+test("one-pool one-vs-two partition replay preserves a task-supported non-first winner", async () => {
+  const base = request(3, ["worker"])
+  const candidates = base.candidates.map((row, index) => ({ ...row, facts: { ...row.facts, inputModalities: index === 1 ? ["text", "image"] : ["text"],
+    ...(index === 2 ? { displayName: "Text-only offer".padEnd(72, "x"), family: "Text".padEnd(48, "x"), published: {
+      source: "https://models.dev/api.json", description: "Only accepts text".padEnd(140, "x"),
+    } } : {}) },
+    knowledge: index === 1 ? { ...row.knowledge, summary: "Accepts scanned receipts and extracts printed totals", strengths: ["image input and printed table extraction"], source: "https://fixture.invalid/receipt-support" } :
+      { model: row.model, known: false } }))
+  const brief = { ...base.input, prompt: "Transcribe a photographed receipt and check the printed total." }
+  const one = syntheticTournament([])
+  const oneResult = await one.backend.choose({ ...base, candidates, input: brief })
+  const two = syntheticTournament(["nominate", "no-viable"])
+  const longBrief = { ...brief, scope: "Receipt only. ".padEnd(13_200, "x") }
+  const twoResult = await two.backend.choose({ ...base, candidates, input: longBrief })
+  expect(one.sizes).toEqual([3])
+  expect(two.sizes).toEqual([2, 1, 1])
+  expect(oneResult).toMatchObject({ model: { id: "model-1" }, probabilityScope: "selected-role" })
+  expect(twoResult).toMatchObject({ model: { id: "model-1" }, probabilityScope: "finalists",
+    probabilities: { "worker|fixture/model-1": 1 } })
+  expect(Object.keys(oneResult.probabilities)).toHaveLength(3)
+  expect(two.assessed).toEqual(one.assessed)
+})
+
+test("a finalist veto never starts a blind runner-up assessment", async () => {
+  const { backend, sizes, assessed } = syntheticTournament([], "inadequate")
+  const result = await backend.choose(request(61, ["worker"]))
+  expect(result.modelAdequacy).toBe("inadequate")
+  expect(sizes).toEqual([60, 1, 2])
+  expect(assessed).toHaveLength(1)
+})
+
+test("semantic abstention stays distinct from a broken router and preserves the caller override menu", async () => {
+  const { backend } = syntheticTournament(["no-viable", "no-viable"], "adequate")
+  const fixture = request(3, ["worker"])
+  const ledger: NativeLedgerRecord[] = []
+  const router = createNativeRouter({ jev: backend, catalog: { listAvailable: () => fixture.candidates.map(row => row.facts) },
+    listOwnedRoles: async () => new Set(["worker"]),
+    pool: { isAllowed: () => true }, knowledge: { get: () => undefined }, outcomes: { list: () => [] },
+    config: { breakerFailures: 1, disableCatalogResearch: true },
+    store: { load: async () => ledger, append: async row => { ledger.push(row) }, exportLines: async () => [] },
+  })
+  const route = await router.route(fixture.input)
+  expect(route).toMatchObject({ kind: "awaiting_selection", reason: "Jev found no viable nominee in the selected role" })
+  if (route.kind !== "awaiting_selection") throw new Error("Missing caller choices")
+  expect(route.candidates.map(row => row.model.id)).toEqual(["model-0", "model-1", "model-2"])
+  const result = await router.select(route.decisionId, route.candidates[1]!.model, "worker", fixture.input.parentSessionID)
+  expect(result).toMatchObject({ kind: "selected", model: { id: "model-1" } })
+  expect(ledger.some(row => row.type === "breaker" && row.consecutiveFailures > 0)).toBe(false)
+  expect(ledger.some(row => row.type === "decision" && JSON.stringify(row.jevFailure?.rawResponse ?? null).includes('"outcome":"no-viable"'))).toBe(true)
+})
+
+test("the full-output reserve can reject a body below the local byte cap, and contextual evidence is binding-specific", () => {
+  const free = { model: "jev-1.13-free", endpoint: "https://opencode.ai/zen/v1/systemone" }
+  expect(nativeJevContext(free)).toBe(64_000)
+  expect(nativeJevContext({ ...free, model: "different" })).toBeUndefined()
+  expect(nativeJevContext({ ...free, endpoint: "https://mirror.invalid/systemone" })).toBeUndefined()
+  const questions = { candidate: { type: "choice", criteria: Object.fromEntries(Array.from({ length: 62 }, (_, i) => [`id${i}`, "x"])) } } satisfies JevQuestionSet
+  const state = "a".repeat(14_000)
+  expect(Buffer.byteLength(JSON.stringify({ model: free.model, state, questions }))).toBeLessThan(NATIVE_JEV_WIRE_BYTES)
+  expect(nativeJevWireFits(free, state, questions)).toBe(false)
+})
+
+test.each(["sparse", "length", "invalid-json"] as const)("rejects a truncated/partial %s response after recording usage if reported", async mode => {
+  const attempts: NativeJevHttpAttempt[] = []
+  const backend = createNativeJevBackend({ session: "local", getApiKey: () => undefined, maxAttempts: 2, postJson: async (_url, _headers, body) => {
+    const reply = successfulReply(body, { input_tokens: 101, output_tokens: 17 })
+    if (mode === "invalid-json") return { status: 200, body: '{"answers":' }
+    if (mode === "length") return { ...reply, body: { ...reply.body, finish_reason: "length" } }
+    const candidate = reply.body.answers.candidate!
+    return { ...reply, body: { ...reply.body, answers: { candidate: { ...candidate, probabilities: { [candidate.choice]: 1 } } } } }
+  } })
+  await expect(backend.choose(request(3, ["worker"]), { beforeRequest() {}, recordAttempt(attempt) { attempts.push(attempt) } })).rejects.toThrow(/Incomplete|Truncated/)
+  expect(attempts).toHaveLength(1)
 })

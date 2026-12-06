@@ -4,6 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { NativeJevRequest } from "../native-routing/types"
 import { createNativeJevBackend } from "../native-routing/jev-adapter"
+import { wireChoice, wireRows } from "../native-routing/jev-test-wire"
+import type { JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type { NativeCatalogContext } from "./types"
 import { createNativeCatalogAdapter } from "./adapter"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
@@ -28,12 +30,13 @@ describe("source-backed pricing to Jev", () => {
         price: { currency: "USD", inputPerMillion: 0, outputPerMillion: 0, source },
         researchedAt: "2026-10-12T00:00:00.000Z",
       })
+      let freeDeployment = "free-alias"
       const context = {
         provider: { list: async () => ({ location: { directory: home }, data: [
           { id: "fake", name: "fake", activation: "enabled", package: "@ai-sdk/openai-compatible", settings: {} },
         ] }) },
         model: { list: async () => ({ location: { directory: home }, data: [
-          model("fake", "free-alias", 0, 0), model("fake", "paid-alias", 0.1, 0.3), model("fake", "unknown-zero", 0, 0),
+          { ...model("fake", "free-alias", 0, 0), modelID: freeDeployment }, model("fake", "paid-alias", 0.1, 0.3), model("fake", "unknown-zero", 0, 0),
         ] }) },
         integration: { connection: { active: async () => undefined, resolve: async () => undefined } },
       } as unknown as NativeCatalogContext
@@ -42,6 +45,9 @@ describe("source-backed pricing to Jev", () => {
         readPool: () => ({ version: 1, allowed: [], updatedAt: "test" }),
         readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
         readHealth: () => ({}),
+        readPublishedModels: async () => new Map([["fake/free-alias", {
+          source: "https://models.dev/api.json", inputPricePerMillion: 0, outputPricePerMillion: 0,
+        }]]),
       })
       const facts = await adapter.catalog.listAvailable()
       const byID = new Map(facts.map((fact) => [fact.id, fact]))
@@ -49,16 +55,16 @@ describe("source-backed pricing to Jev", () => {
       expect(byID.get("paid-alias")).toMatchObject({ inputPricePerMillion: 0.1, outputPricePerMillion: 0.3, priceCurrency: "USD" })
       expect(byID.get("unknown-zero")).toMatchObject({ priceSource: "unknown", priceCurrency: "unknown" })
 
-      let transmitted: Record<string, string> = {}
+      let transmitted: ReturnType<typeof wireRows> = []
       const jev = createNativeJevBackend({
         getApiKey: () => "fixture-key",
         maxAttempts: 1,
         postJson: async (_url, _headers, body) => {
-          const request = body as { questions: { candidate?: { criteria: Record<string, string> } } }
-          if (request.questions.candidate) transmitted = request.questions.candidate.criteria
-          const freeKey = "worker|fake/free-alias"
+          const { questions } = body as { questions: JevQuestionSet }
+          if (questions.candidate) transmitted = wireRows(questions)
+          const freeKey = transmitted.find(([, row]) => row.model.id === "free-alias")![0]
           return { status: 200, body: { model: "local-fixture", answers: {
-            candidate: { type: "choice", choice: freeKey, confidence: 0.99, probabilities: { [freeKey]: 1 } },
+            candidate: wireChoice(questions, "candidate", freeKey, 0.99),
             modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } },
             lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
           }, usage: { input_tokens: 10, output_tokens: 2 } } }
@@ -76,11 +82,18 @@ describe("source-backed pricing to Jev", () => {
       })
 
       expect(selected.model).toMatchObject({ providerID: "fake", id: "free-alias" })
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).listed).toEqual([0, 0])
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).rateSource).toBe(source)
-      expect(JSON.parse(transmitted["worker|fake/paid-alias"]!).listed).toEqual([0.1, 0.3])
-      expect(JSON.parse(transmitted["worker|fake/unknown-zero"]!).listed).toBeUndefined()
+      const projected = (id: string) => transmitted.find(([, row]) => row.model.id === id)![1] as Record<string, unknown>
+      expect(projected("free-alias").listed).toEqual([0, 0])
+      expect(projected("free-alias").rateSource).toBe(source)
+      expect(projected("paid-alias").listed).toEqual([0.1, 0.3])
+      expect(projected("unknown-zero").listed).toBeUndefined()
       expect(store.readPrice({ providerID: "fake", id: "free-alias" })?.source).toBe(source)
+      freeDeployment = "different-deployment"
+      const rebound = (await adapter.catalog.listAvailable()).find(row => row.id === "free-alias")
+      expect(rebound).toMatchObject({ available: true, priceSource: "unknown", priceCurrency: "unknown" })
+      expect(rebound?.published).toBeUndefined()
+      expect(rebound?.inputPricePerMillion).toBeUndefined()
+      expect(rebound?.outputPricePerMillion).toBeUndefined()
     } finally {
       rmSync(home, { recursive: true, force: true })
     }

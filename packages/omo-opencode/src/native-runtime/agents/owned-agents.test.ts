@@ -3,10 +3,29 @@ import { mkdtemp, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, spyOn, test } from "bun:test"
-import { installOwnedAgents, ownedAgentIds } from "./owned-agents"
+import { installOwnedAgents, ownedAgentIds, registeredOwnedAgentIDs } from "./owned-agents"
+import { parseFrontmatter } from "../../shared/frontmatter"
 import retiredMarkdown from "../../../assets/native-agents/momo-catalog-researcher.md" with { type: "text" }
 
 describe("owned native agent files", () => {
+  test("requires both installation ownership and a unique current department definition", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "momo-owned-registry-"))
+    try {
+      const id = "momo-reviewer"
+      const installed = installOwnedAgents(directory)
+      const parsed = parseFrontmatter<{ mode: string }>(await readFile(join(directory, `${id}.md`), "utf8"))
+      const agent = { id, mode: parsed.data.mode, system: parsed.body.trim() }
+      const active = new Set(installed.owned)
+      expect([...registeredOwnedAgentIDs(active, [agent])]).toEqual([id])
+      expect(registeredOwnedAgentIDs(active, []).has(id)).toBe(false)
+      expect(registeredOwnedAgentIDs(active, [{ ...agent, system: "Project-level override" }]).has(id)).toBe(false)
+      expect(registeredOwnedAgentIDs(active, [agent, agent]).has(id)).toBe(false)
+      expect(registeredOwnedAgentIDs(new Set(), [agent]).has(id)).toBe(false)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test("emits real frontmatter and preserves same-name unowned user files", async () => {
     const directory = await mkdtemp(join(tmpdir(), "momo-owned-agents-"))
     try {

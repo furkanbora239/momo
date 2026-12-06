@@ -33,7 +33,7 @@ function transportLayer(layer: ModelInfo | ProviderInfo) {
 }
 
 /** Scope: the observable native provider/model transport, not credentials or catalog evidence. */
-export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo): string | undefined {
+export function nativeRuntimeBinding(provider: ProviderInfo, model: ModelInfo) {
   if (provider.id !== model.providerID || !provider.package ||
       [provider.id, provider.integrationID, model.id, model.modelID].some(id =>
         id !== undefined && (typeof id !== "string" || !identifier.test(id) || id.includes("://")))) return
@@ -41,10 +41,16 @@ export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo)
   const modelLayer = transportLayer(model)
   // Without a concrete endpoint the SDK may infer one from private options
   // that are not available as a resolved public transport.
-  if (!providerLayer || !modelLayer || !(providerLayer[2] || modelLayer[2])) return
-  const efforts = nativeEffortBindings(model)
-  return `v1:${createHash("sha256").update(JSON.stringify([
+  const url = modelLayer?.[2] ?? providerLayer?.[2]
+  if (!providerLayer || !modelLayer || !url) return
+  const efforts = nativeEffortBindings(provider, model, url)
+  const transport = `v1:${createHash("sha256").update(JSON.stringify([
     provider.id, provider.integrationID ?? null, model.id, model.modelID, providerLayer, modelLayer,
     ...(efforts.length ? [efforts] : []),
   ])).digest("hex")}`
+  return { transport, efforts }
+}
+
+export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo): string | undefined {
+  return nativeRuntimeBinding(provider, model)?.transport
 }

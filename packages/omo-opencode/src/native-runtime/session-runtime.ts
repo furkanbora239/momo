@@ -26,6 +26,7 @@ export function createNativeSessionRuntime(input: {
   repository: NativeTaskRepository
   resolveOwnedRole: (session: SessionInfo) => NativeTaskRole | undefined
   resolveOwnedAgentID: (role: NativeTaskRole) => string | undefined
+  isRegisteredOwnedAgent?: (id: string) => Promise<boolean>
   verifySessionOwner: (session: SessionInfo) => Promise<void>
   beforeModelRequest?: (session: SessionInfo) => Promise<void>
   beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>
@@ -41,6 +42,9 @@ export function createNativeSessionRuntime(input: {
 
   async function resolveCaller(sessionID: string): ReturnType<NativeTaskRuntime["resolveCaller"]> {
     const session = await ownedSession(sessionID)
+    if (session.agent && await input.isRegisteredOwnedAgent?.(session.agent) === false) {
+      throw new Error("Only sessions running an installed momo agent can create native tasks")
+    }
     const model = session.model && { providerID: session.model.providerID, id: session.model.id }
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
     if (metadata !== undefined) {
@@ -72,7 +76,9 @@ export function createNativeSessionRuntime(input: {
     const allocationKey = args.allocationGeneration === undefined ? args.taskID : `${args.taskID}:allocation:${args.allocationGeneration}`
     const sessionID = stableID("ses", args.replacement ? `replacement:${allocationKey}` : allocationKey, 26)
     const agentID = input.resolveOwnedAgentID(args.role)
-    if (agentID === undefined) throw new Error(`No installed momo agent is registered for role ${args.role}`)
+    if (agentID === undefined || await input.isRegisteredOwnedAgent?.(agentID) === false) {
+      throw new Error(`No installed momo agent is registered for role ${args.role}`)
+    }
     const expected: NativeSessionMetadata = {
       version: 1,
       taskID: args.taskID,
@@ -391,15 +397,18 @@ export function createNativeSessionRuntime(input: {
   async function admitModelRequest(sessionID: string, knownTask?: NativeTask): Promise<void> {
     const session = await ownedSession(sessionID)
     await input.beforeModelRequest?.(session)
-    if (input.beforeTaskTransport === undefined) return
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
     if (!knownTask && !metadata) return
+    if (input.beforeTaskTransport === undefined && input.isRegisteredOwnedAgent === undefined) return
     const task = knownTask ?? (metadata && await input.repository.get(metadata.taskID))
     if (!task || task.sessionID !== session.id || !session.model || !task.model || !sameModel(session.model, task.model) ||
         (task.role !== undefined && session.agent !== input.resolveOwnedAgentID(task.role))) {
       throw new Error("Native child session no longer matches its durable model assignment")
     }
-    await input.beforeTaskTransport(task, session.model)
+    await input.beforeTaskTransport?.(task, session.model)
+    if (session.agent === undefined || await input.isRegisteredOwnedAgent?.(session.agent) === false) {
+      throw new Error("Native child role is no longer registered as an installed momo agent")
+    }
   }
 
   async function questionIsPending(taskID: string, questionID: string, escalated: boolean): Promise<boolean> {

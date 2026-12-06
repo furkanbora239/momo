@@ -50,6 +50,7 @@ export interface NativePublishedModelMetadata {
 }
 
 export interface NativeModelFacts extends NativeModelRef {
+  readonly transportModelID?: string
   readonly displayName?: string
   readonly family?: string
   readonly canonical?: string
@@ -66,6 +67,7 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly toolCall?: boolean
   /** Only observed native variants with supported effort controls. Missing is unknown. */
   readonly effortVariants?: readonly string[]
+  readonly effortOptions?: readonly import("../native-catalog/effort-variants").NativeEffortOption[]
   readonly inputModalities?: readonly string[]
   readonly outputModalities?: readonly string[]
   readonly capabilities?: readonly string[]
@@ -293,6 +295,8 @@ export interface NativeRouterConfig {
 }
 
 export interface NativeRouterDeps {
+  /** Current OpenCode registry intersected with the plugin-owned roles. */
+  readonly listOwnedRoles?: () => Promise<ReadonlySet<NativeRole>>
   /** Runtime-only proof of an owned discovery root; never accepted from tool arguments. */
   readonly authorizeCatalogResearch?: (input: NativeRouteInput) => Promise<boolean>
   readonly accountant?: import("./jev-accountant").NativeJevAccountant

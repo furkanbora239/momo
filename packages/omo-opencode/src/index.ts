@@ -1,6 +1,6 @@
 import { registerNativeMcpControl } from "./native-mcp"
 import { Plugin } from "@opencode/plugin"
-import { installOwnedAgents } from "./native-runtime/agents/owned-agents"
+import { installOwnedAgents, matchesOwnedAgent } from "./native-runtime/agents/owned-agents"
 import { registerNativePermissions } from "./native-runtime/permission-policy"
 import { nativeAgentPermissions } from "./native-runtime/role-policy"
 import { ownedAgentID } from "./native-runtime/role-policy"
@@ -17,9 +17,10 @@ export const omoPlugin = Plugin.define({
       for (const id of agents.owned) {
         const agent = editor.get(id)
         const role = ownedAgentID(id)
-        if (agent && role) editor.update(id, (value) => { value.permissions = nativeAgentPermissions(role) })
+        if (agent && role && matchesOwnedAgent({ id, system: agent.system, mode: agent.mode })) editor.update(id, (value) => { value.permissions = nativeAgentPermissions(role) })
       }
-      if (agents.owned.includes("momo-orchestrator")) editor.default("momo-orchestrator")
+      const root = editor.get("momo-orchestrator")
+      if (agents.owned.includes("momo-orchestrator") && root && matchesOwnedAgent({ id: "momo-orchestrator", system: root.system, mode: root.mode })) editor.default("momo-orchestrator")
     })
     const disposePermissions = await registerNativePermissions(ctx, activeOwnedIDs)
     const native = await registerNativeTools(ctx, activeOwnedIDs)

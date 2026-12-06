@@ -18,7 +18,7 @@ import type {
 } from "./types"
 import { candidateFrom, rankUncertainCandidates, refKey, sameAssignment, sameModel, supportsAssignment } from "./candidate-ranking"
 import { isJevAnswer } from "./jev-answer-validation"
-import { nativeJevFailureAdmission, nativeJevFailureEvidence, nativeJevFailureNotSent } from "./jev-adapter"
+import { nativeJevFailureAdmission, nativeJevFailureEvidence, nativeJevFailureNotSent, nativeJevNoSelection } from "./jev-adapter"
 import { allowedRoles, validateInput } from "./role-policy"
 import { workerPriceCeiling, workerReplacementCandidates } from "./worker-replacement-policy"
 import { topologyFromFailure } from "./topology-failure"
@@ -93,8 +93,11 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
   async function snapshot(input: NativeRouteInput): Promise<NativeCandidate[]> {
     const revisionRole = input.revisionOfTaskID && input.sourceDecisionID ? byDecision.get(input.sourceDecisionID)?.selected?.role : undefined
-    const configuredRoles = activeRoles(input)
+    const allowed = activeRoles(input)
+    const installed = await deps.listOwnedRoles?.()
+    const configuredRoles = installed ? allowed.filter(role => installed.has(role)) : allowed
     const roles = revisionRole ? configuredRoles.filter(role => role === revisionRole) : configuredRoles
+    if (!roles.length) return []
     const advisorConsultation = input.kind === "consultation"
     if (advisorConsultation && advisorModels().length === 0) return []
     const catalogFacts = await deps.catalog.listAvailable()
@@ -169,7 +172,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return {
       decisionId,
       input,
-      allowedRoles: activeRoles(input),
+      allowedRoles: [...new Set(candidates.map(candidate => candidate.role))],
       candidates,
       knowledge: [...knownFacts.values()],
       outcomes,
@@ -315,14 +318,15 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         const receipt = accountant.receipt(`routing:${decisionId}`)
         billing = receipt?.usage
         const notSent = receipt?.status === "not_sent" || !receipt && nativeJevFailureNotSent(failure)
-        if (!notSent && !nativeJevFailureAdmission(failure)) {
+        const judgment = nativeJevNoSelection(failure)
+        if (!notSent && !judgment && !nativeJevFailureAdmission(failure)) {
           consecutiveFailures += 1
           if (consecutiveFailures >= breakerLimit) openUntil = now() + breakerCooldownMs
           await persistBreaker()
         }
         const message = failure instanceof Error ? failure.message : String(failure)
         const bindingFailure = assessedTransportFailure(failure)
-        const baseReason = bindingFailure?.reason ?? (message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`)
+        const baseReason = judgment?.message ?? bindingFailure?.reason ?? (message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`)
         const recovered = topologyFromFailure(failure)
         const lane = input.topology ?? ((recovered?.confidence ?? 0) >= threshold ? recovered?.lane : undefined)
         const topologyDecision = lane ? { lane, source: input.topology ? "caller" as const : "jev" as const, confidence: recovered?.confidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : recovered?.rationale } : undefined
