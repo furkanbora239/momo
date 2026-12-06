@@ -9,6 +9,7 @@ export type {
   NativeCatalog,
   NativeDecisionRecord,
   NativeDispatchFact,
+  NativeHostRequest,
   NativeJev,
   NativeJevAnswer,
   NativeJevBillingBinding,

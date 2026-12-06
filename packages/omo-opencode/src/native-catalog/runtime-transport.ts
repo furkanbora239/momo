@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import type { NativeHostRequest } from "../native-routing"
 import { nativeEffortBindings } from "./effort-variants"
 
 const identifier = /^[a-zA-Z0-9@][a-zA-Z0-9@._:/+-]{0,255}$/
@@ -48,9 +49,35 @@ export function nativeRuntimeBinding(provider: ProviderInfo, model: ModelInfo) {
     provider.id, provider.integrationID ?? null, model.id, model.modelID, providerLayer, modelLayer,
     ...(efforts.length ? [efforts] : []),
   ])).digest("hex")}`
-  return { transport, efforts }
+  return { transport, efforts, endpoint: url, sdk: model.package ?? provider.package }
 }
 
 export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo): string | undefined {
   return nativeRuntimeBinding(provider, model)?.transport
+}
+
+/** These observations are ephemeral. Never include URLs, bodies or headers in a receipt. */
+export async function matchesHostRequest(binding: NonNullable<ReturnType<typeof nativeRuntimeBinding>>, model: ModelInfo,
+  variant: string | undefined, host: NativeHostRequest) {
+  const base = binding.endpoint.replace(/\/+$/, "")
+  if (host.baseURL !== undefined && endpoint(host.baseURL)?.replace(/\/+$/, "") !== base) return false
+  const request = host.request
+  if (!request) return true
+  const url = new URL(request.url)
+  if (url.username || url.password || !(url.origin + url.pathname).startsWith(base + "/")) return false
+  const route = (url.origin + url.pathname).slice(base.length)
+  if (["@opencode/ai/providers/openai-compatible", "@opencode/ai/providers/openai/chat"].includes(binding.sdk) && route !== "/chat/completions") return false
+  if (binding.sdk === "@opencode/ai/providers/openai" && !["/responses", "/chat/completions"].includes(route)) return false
+  if (/\/(chat\/completions|responses|messages)$/.test(url.pathname)) {
+    const body = await request.clone().json()
+    if (!body || typeof body !== "object" || !("model" in body) || body.model !== model.modelID) return false
+    const effort = binding.efforts.find(option => option.id === variant)
+    if (effort) {
+      const reasoning = "reasoning" in body ? body.reasoning : undefined
+      const applied = "reasoning_effort" in body ? body.reasoning_effort :
+        reasoning && typeof reasoning === "object" && "effort" in reasoning ? reasoning.effort : undefined
+      if (applied !== effort.effective.value) return false
+    }
+  }
+  return request === host.request
 }

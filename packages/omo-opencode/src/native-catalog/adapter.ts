@@ -17,7 +17,7 @@ import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "
 import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
 import { connectedNativeProviders, isNativeModelProviderConnected, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
-import { nativeRuntimeBinding, nativeRuntimeTransport } from "./runtime-transport"
+import { nativeRuntimeBinding, matchesHostRequest } from "./runtime-transport"
 
 export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions) {
   const now = options.now ?? Date.now
@@ -231,18 +231,29 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     return visible
   }
 
+  async function currentBinding(ref: NativeModelRef) {
+    // Do not reuse a public cache generation or an in-flight catalog refresh
+    // as proof of which transport the native alias currently resolves to.
+    const models = (await options.context.model.list()).data.filter(model =>
+      model.providerID === ref.providerID && model.id === ref.id)
+    const providers = (await options.context.provider.list()).data.filter(provider => provider.id === ref.providerID)
+    if (models.length !== 1 || providers.length !== 1 || !models[0]!.enabled ||
+        models[0]!.status === "deprecated" || providers[0]!.activation === "disabled") return
+    const binding = nativeRuntimeBinding(providers[0]!, models[0]!)
+    return binding && { binding, model: models[0]! }
+  }
+
   const catalog: NativeCatalog = {
     listAvailable: async () => (await refresh()).models,
     capturedTransport: row => runtimeFacts.get(row)?.transport,
-    async readTransport(ref) {
-      // Do not reuse a public cache generation or an in-flight catalog refresh
-      // as proof of which transport the native alias currently resolves to.
-      const models = (await options.context.model.list()).data.filter(model =>
-        model.providerID === ref.providerID && model.id === ref.id)
-      const providers = (await options.context.provider.list()).data.filter(provider => provider.id === ref.providerID)
-      if (models.length !== 1 || providers.length !== 1 || !models[0]!.enabled ||
-          models[0]!.status === "deprecated" || providers[0]!.activation === "disabled") return
-      return nativeRuntimeTransport(providers[0]!, models[0]!)
+    async readTransport(ref, host) {
+      const first = await currentBinding(ref)
+      if (!host || !first) return first?.binding.transport
+      if (!await matchesHostRequest(first.binding, first.model, ref.variant, host)) return
+      // Reading a streamed request body and resolving two registry resources
+      // are asynchronous. Reject observed movement; these are not atomic reads.
+      const last = await currentBinding(ref)
+      if (last?.binding.transport === first.binding.transport) return last.binding.transport
     },
   }
   const pool = {

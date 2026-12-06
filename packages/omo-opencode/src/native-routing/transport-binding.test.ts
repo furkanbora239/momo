@@ -36,13 +36,14 @@ function fixture(ledgerPath?: string, listOwnedRoles?: () => Promise<ReadonlySet
   const records: NativeLedgerRecord[] = []
   let current: ModelInfo = model
   let currentProvider: ProviderInfo = provider
+  let afterModelList: (() => void) | undefined
   let allowed = true
   let revision = "a".repeat(64)
   let changeAt: ((stage: string) => void) | undefined
   const ledger = ledgerPath === undefined ? undefined : createJsonlNativeRouterStore(ledgerPath)
   const catalog = createNativeCatalogAdapter({
     context: {
-      provider: { list: async () => ({ data: [currentProvider] }) },
+      provider: { list: async () => { afterModelList?.(); return { data: [currentProvider] } } },
       model: { list: async () => ({ data: [current, spare] }) },
       integration: { connection: { active: async () => undefined } },
     } as unknown as NativeCatalogContext,
@@ -82,6 +83,7 @@ function fixture(ledgerPath?: string, listOwnedRoles?: () => Promise<ReadonlySet
   }
   return { router: createNativeRouter(deps), restart: () => createNativeRouter(deps), catalog, stages, records,
     latest: () => records.filter((record): record is NativeDecisionRecord => record.type === "decision").at(-1)!,
+    onProviderRead: (callback: () => void) => { afterModelList = callback },
     onStage: (change: (stage: string) => void) => { changeAt = change },
     changeModel: (patch: Partial<ModelInfo>) => { current = { ...current, ...patch } },
     changeProvider: (patch: Partial<ProviderInfo>) => { currentProvider = { ...currentProvider, ...patch } },
@@ -441,6 +443,27 @@ test.each(["context", "capability", "effort", "receipt", "task requirements"] as
     await expect(restored(task, task.model!, true)).rejects.toThrow("recorded role")
   },
 )
+
+test("host wire checks the resolved endpoint, deployment, effort and a second transport sample", async () => {
+  const f = fixture()
+  f.changeProvider({ package: "@opencode/ai/providers/openai" })
+  f.changeModel({ variants: [{ id: "quick", settings: { reasoningEffort: "low" } }] })
+  const ref = { ...alias, variant: "quick" }
+  const digest = await f.catalog.catalog.readTransport(ref)
+  expect(digest).toMatch(/^v1:/)
+  const host = (base: string, modelID: string, effort: string) => ({ request: new Request(base + "/responses", {
+    method: "POST", body: JSON.stringify({ model: modelID, reasoning: { effort } }),
+  }) })
+  const base = "https://api.openai.com/v1"
+  const read = (baseURL = base, id = "release-1", effort = "low") => f.catalog.catalog.readTransport(ref, host(baseURL, id, effort))
+  expect(await read()).toBe(digest)
+  expect(await read(base + "-other")).toBeUndefined()
+  expect(await read(base, "release-2")).toBeUndefined()
+  expect(await read(base, "release-1", "high")).toBeUndefined()
+  expect(await f.catalog.catalog.readTransport(ref, { baseURL: "https://other.invalid/v1" })).toBeUndefined()
+  f.onProviderRead(() => f.changeModel({ modelID: "release-2" }))
+  expect(await read()).toBeUndefined()
+})
 
 test.each([true, false])("only a proved unsent receipt can reopen its lane (explicit: %s)", async explicit => {
   const roles = new Set<NativeRole>(["worker", "reviewer"])

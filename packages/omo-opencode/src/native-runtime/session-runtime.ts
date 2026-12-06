@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { isMessageNotFoundError, type FormFields, type SessionInfo, type V2Event } from "@opencode/client"
 import type { NativeTask, NativeTaskEvent, NativeTaskQuestion, NativeTaskRepository, NativeTaskRole, NativeTaskRuntime } from "../native-task/types"
 import { NativeContinuationDenied, NativeSubmissionUnconfirmed, nativeModelAdmissionDenial, nativeModelAdmissionMarker } from "../native-task"
+import { NativeAssessedTransportError, type NativeHostRequest } from "../native-routing"
 import { childrenWakeMessageID, deliveryMessageID } from "./delivery-message-id"
 import { discoverNativeV2Client, type NativeV2Client } from "./v2-service-client"
 
@@ -17,7 +18,7 @@ type NativeSessionMetadata = {
 }
 
 export type NativeSessionRuntime = NativeTaskRuntime & {
-  guardManagedGeneration(event: { sessionID: string; agent: string; model: NonNullable<SessionInfo["model"]> }, readSession: () => Promise<SessionInfo>): Promise<void>
+  guardManagedGeneration(event: NativeHostRequest & { sessionID: string; agent: string; model: NonNullable<SessionInfo["model"]> }, readSession: () => Promise<SessionInfo>): Promise<void>
   onFormEvent(event: V2Event): Promise<boolean>
   askParent(sessionID: string, prompt: string, options: string[] | undefined, signal: AbortSignal): Promise<unknown>
   currentUserTurn(sessionID: string): Promise<{ id: string; text: string } | undefined>
@@ -29,9 +30,10 @@ export function createNativeSessionRuntime(input: {
   resolveOwnedRole: (session: SessionInfo) => NativeTaskRole | undefined
   resolveOwnedAgentID: (role: NativeTaskRole) => string | undefined
   isRegisteredOwnedAgent?: (id: string) => Promise<boolean>
+  isUnconfiguredDefault?: (model: NonNullable<SessionInfo["model"]>) => Promise<boolean>
   verifySessionOwner: (session: SessionInfo) => Promise<void>
   beforeModelRequest?: (session: SessionInfo) => Promise<void>
-  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>, initialPrompt: boolean) => Promise<void>
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>, initialPrompt: boolean, host?: NativeHostRequest) => Promise<void>
   onParentAnswer?: (taskID: string, questionID: string, answer: unknown, replyingSessionID: string) => Promise<void>
   onEvent?: (event: NativeTaskEvent) => Promise<void>
 }): NativeSessionRuntime {
@@ -93,7 +95,7 @@ export function createNativeSessionRuntime(input: {
     if (existing !== undefined) {
       await input.verifySessionOwner(existing)
       const parent = await ownedSession(args.parentSessionID)
-      if (!sameMetadata(readNativeMetadata(existing.metadata?.momoNativeTask), expected) || existing.parentID !== args.parentSessionID || existing.agent !== agentID || !sameModel(existing.model, args.model) || existing.projectID !== parent.projectID || existing.location.directory !== parent.location.directory) {
+      if (!sameMetadata(readNativeMetadata(existing.metadata?.momoNativeTask), expected) || existing.parentID !== args.parentSessionID || existing.agent !== agentID || !await matchesHostModel(existing.model, args.model) || existing.projectID !== parent.projectID || existing.location.directory !== parent.location.directory) {
         throw new Error("Deterministic OpenCode session ID is already owned by another task")
       }
       return { sessionID: existing.id }
@@ -108,7 +110,7 @@ export function createNativeSessionRuntime(input: {
       location: { directory: parent.location.directory },
       metadata: { momoNativeTask: expected },
     })
-    if (created.id !== sessionID || created.parentID !== args.parentSessionID || created.agent !== agentID || !sameModel(created.model, args.model) || created.projectID !== parent.projectID || created.location.directory !== parent.location.directory) {
+    if (created.id !== sessionID || created.parentID !== args.parentSessionID || created.agent !== agentID || !await matchesHostModel(created.model, args.model) || created.projectID !== parent.projectID || created.location.directory !== parent.location.directory) {
       throw new Error("OpenCode child session does not match its durable task assignment")
     }
     return { sessionID: created.id }
@@ -441,42 +443,57 @@ export function createNativeSessionRuntime(input: {
   async function guardManagedGeneration(event: Parameters<NativeSessionRuntime["guardManagedGeneration"]>[0], readSession: () => Promise<SessionInfo>): Promise<void> {
     // Native OpenCode can restart an already-accepted request without a momo
     // prompt or wake POST. Scope this last gate to durable/marked children.
-    const session = await readSession().catch(() => undefined)
-    if (session && session.parentID === undefined && session.metadata?.momoNativeTask === undefined) return
     try {
-      const task = await findTaskBySession(input.repository, event.sessionID).catch(() => undefined)
-      if (!task && session?.metadata?.momoNativeTask === undefined) return
-      if (!task || !session || session.parentID === undefined || ["cancelled", "succeeded", "failed"].includes(task.state) ||
-          event.sessionID !== session.id || event.agent !== session.agent || !session.model || !sameModel(event.model, session.model)) {
-        throw new Error("Native managed generation has no matching active assignment")
+      const session = await readSession()
+      if (session.id !== event.sessionID) throw new Error("Host session lookup returned another session")
+      if (session.parentID === undefined && session.metadata?.momoNativeTask === undefined) return
+      const task = await lookupTaskBySession(input.repository, event.sessionID)
+      if (!task && session.metadata?.momoNativeTask === undefined) return
+      if (!task || !activeHostAssignment(task, session, event)) throw new Error("Native managed generation has no matching active assignment")
+      const identity = admissionIdentity(task)
+      const sessionIdentity = hostSessionIdentity(session)
+      const submitted = task.firstPrompt === "submitted"
+      const baseURL = event.baseURL, request = event.request
+      await assertModelRequest(event.sessionID, task, false, session, event)
+      const [current, latest] = await Promise.all([input.repository.get(task.id), readSession()])
+      if (!current || identity !== admissionIdentity(current) || !activeHostAssignment(current, latest, event) ||
+          sessionIdentity !== hostSessionIdentity(latest) || (submitted && current.firstPrompt !== "submitted") ||
+          event.baseURL !== baseURL || event.request !== request || !current.model || !await matchesHostModel(latest.model, current.model)) {
+        throw new Error("Native managed generation changed during admission")
       }
-      await assertModelRequest(event.sessionID, task, false, session)
     } catch (error) {
       throw new Error(`${nativeModelAdmissionMarker}${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
-  async function assertModelRequest(sessionID: string, knownTask: NativeTask | undefined, initialPrompt: boolean, owned?: SessionInfo): Promise<void> {
+  async function matchesHostModel(actual: SessionInfo["model"], expected: NonNullable<SessionInfo["model"]>) {
+    if (sameModel(actual, expected)) return true
+    return actual?.variant === "default" && expected.variant === undefined && actual.providerID === expected.providerID &&
+      actual.id === expected.id && await input.isUnconfiguredDefault?.(actual) === true
+  }
+
+  async function assertModelRequest(sessionID: string, knownTask: NativeTask | undefined, initialPrompt: boolean, owned?: SessionInfo, host?: NativeHostRequest): Promise<void> {
     const session = owned ?? await ownedSession(sessionID)
-    await input.beforeModelRequest?.(session)
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
-    if (!knownTask && !metadata && session.parentID === undefined) return
-    if (input.beforeTaskTransport === undefined && input.isRegisteredOwnedAgent === undefined) return
+    if ((!knownTask && !metadata && session.parentID === undefined) ||
+        (input.beforeTaskTransport === undefined && input.isRegisteredOwnedAgent === undefined)) return input.beforeModelRequest?.(session)
     const task = knownTask ?? (metadata && await input.repository.get(metadata.taskID))
-    if (!task || task.sessionID !== session.id || !session.model || !task.model || !sameModel(session.model, task.model) ||
+    if (!task || task.sessionID !== session.id || !session.model || !task.model || !await matchesHostModel(session.model, task.model) ||
         (task.role !== undefined && session.agent !== input.resolveOwnedAgentID(task.role)) ||
         (input.beforeTaskTransport && (!metadata || metadata.taskID !== task.id || metadata.role !== task.role ||
           metadata.parentSessionID !== task.parentSessionID || session.parentID !== task.parentSessionID ||
           metadata.rootSessionID !== task.rootSessionID || !sameModel(metadata.model, task.model)))) {
       throw new Error("Native child session no longer matches its durable model assignment")
     }
+    await input.beforeModelRequest?.({ ...session, model: task.model })
     if (session.agent === undefined || await input.isRegisteredOwnedAgent?.(session.agent) === false) {
+      if (initialPrompt) throw new NativeAssessedTransportError("Native child role is no longer registered as an installed momo agent")
       throw new Error("Native child role is no longer registered as an installed momo agent")
     }
     if (input.beforeTaskTransport && task.decisionId && !initialPrompt && task.firstPrompt !== "submitted" && !await hasOriginalPrompt(task)) {
       throw new NativeSubmissionUnconfirmed("Native continuation requires evidence of the original prompt submission")
     }
-    await input.beforeTaskTransport?.(task, session.model, initialPrompt)
+    await input.beforeTaskTransport?.(task, task.model, initialPrompt, host)
   }
 
   async function questionIsPending(taskID: string, questionID: string, escalated: boolean): Promise<boolean> {
@@ -531,6 +548,21 @@ export function createNativeSessionRuntime(input: {
   }
 }
 
+function activeHostAssignment(task: NativeTask, session: SessionInfo, event: Parameters<NativeSessionRuntime["guardManagedGeneration"]>[0]) {
+  return task.sessionID === event.sessionID && session.id === event.sessionID && session.parentID === task.parentSessionID &&
+    !["cancelled", "succeeded", "failed"].includes(task.state) && event.agent === session.agent && sameModel(session.model, event.model)
+}
+
+function hostSessionIdentity(session: SessionInfo) {
+  return JSON.stringify([session.id, session.agent, session.model, session.parentID, session.projectID,
+    session.location.directory, readNativeMetadata(session.metadata?.momoNativeTask)])
+}
+
+function admissionIdentity(task: NativeTask) {
+  return JSON.stringify([task.sessionID, task.parentSessionID, task.rootSessionID, task.role, task.model, task.decisionId,
+    task.dispatchStatus, task.requiredContextLength, task.requiredCapabilities, task.failedWorkerAttempt?.sessionID])
+}
+
 function isForwardedForm(value: unknown): boolean {
   const metadata = asRecord(value)
   return metadata?.momoNativeFormKind === "question" || metadata?.momoNativeFormKind === "escalation"
@@ -558,8 +590,16 @@ async function findSession(api: NativeV2Client, sessionID: string): Promise<Sess
   }
 }
 
+async function lookupTaskBySession(repository: NativeTaskRepository, sessionID: string): Promise<NativeTask | undefined> {
+  const tasks = await repository.list()
+  if (tasks.some(task => task.failedWorkerAttempt?.sessionID === sessionID)) throw new Error("Superseded native worker session")
+  const active = tasks.filter(task => task.sessionID === sessionID)
+  if (active.length > 1) throw new Error("Ambiguous native session ownership")
+  return active[0]
+}
+
 async function findTaskBySession(repository: NativeTaskRepository, sessionID: string): Promise<NativeTask> {
-  const task = (await repository.list()).find((candidate) => candidate.sessionID === sessionID)
+  const task = await lookupTaskBySession(repository, sessionID)
   if (task === undefined) throw new Error("Cannot start an OpenCode session without a durable native task record")
   return task
 }

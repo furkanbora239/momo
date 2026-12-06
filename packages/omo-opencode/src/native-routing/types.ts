@@ -217,12 +217,15 @@ export interface NativeJevHttpAttempt {
   readonly error?: string
 }
 
+/** Mutable V2 hook observations, never persisted. Not an immutable provider handle. */
+export interface NativeHostRequest { baseURL?: string; request?: Request }
+
 export interface NativeCatalog {
   listAvailable(): Promise<readonly NativeModelFacts[]> | readonly NativeModelFacts[]
   /** Private binding of the exact row used for routing; never a public catalog fact. */
   capturedTransport?(facts: NativeModelFacts): string | undefined
   /** Independently resolve the current native alias, without public cache data. */
-  readTransport?(model: NativeModelRef): Promise<string | undefined>
+  readTransport?(model: NativeModelRef, host?: NativeHostRequest): Promise<string | undefined>
 }
 
 export interface NativePool {

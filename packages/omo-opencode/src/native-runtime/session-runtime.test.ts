@@ -10,7 +10,7 @@ import { transportChanged } from "../native-routing/assessed-transport"
 
 function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void,
   beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>,
-  isRegisteredOwnedAgent?: (id: string) => Promise<boolean>) {
+  isRegisteredOwnedAgent?: (id: string) => Promise<boolean>, isUnconfiguredDefault?: () => Promise<boolean>) {
   const sessions = new Map<string, SessionInfo>()
   const forms = new Map<string, FormDetail>()
   const inbox = new Map<string, { id: string; sessionID: string; delivery: string }>()
@@ -128,6 +128,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
       beforeModelRequest,
       beforeTaskTransport,
       isRegisteredOwnedAgent,
+      isUnconfiguredDefault,
       onEvent: async (event) => {
         if (event.type !== "question.asked") return
         task.state = "waiting_question"
@@ -299,12 +300,54 @@ describe("native V2 session runtime", () => {
       ...child, id: "unrelated", metadata: undefined,
     }))
     expect(checked).toBe(0)
-    await expect(h.runtime.guardManagedGeneration(event, async () => { throw new Error("temporary session lookup failure") })).rejects.toThrow("no matching active assignment")
+    await expect(h.runtime.guardManagedGeneration(event, async () => { throw new Error("temporary session lookup failure") })).rejects.toThrow("temporary session lookup failure")
     await expect(h.runtime.guardManagedGeneration({ ...event, model: { ...event.model, variant: "wrong" } }, async () => child)).rejects.toThrow("no matching active assignment")
     await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("required capability disappeared")
     available = true
     await h.runtime.guardManagedGeneration(event, async () => child)
     expect(checked).toBe(2)
+  })
+
+  it("treats cold identity failures and superseded attempts as distinct from an unmanaged child", async () => {
+    const h = harness()
+    const child = { ...h.sessions.get("ses_child")!, metadata: undefined, model: h.task.model }
+    const event = { sessionID: child.id, agent: child.agent!, model: h.task.model! }
+    h.task.failedWorkerAttempt = { sessionID: child.id, model: event.model, decisionId: "old", failureID: "receipt", failedAt: 1, reason: "rate_limit" }
+    h.task.sessionID = "replacement"
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("Superseded")
+    h.repository.list = async () => { throw Error("unreadable task store") }
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("unreadable task store")
+    const root = h.sessions.get("ses_root")!
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: root.id }, async () => root)
+    await expect(h.runtime.guardManagedGeneration(event, async () => root)).rejects.toThrow("another session")
+    h.repository.list = async () => []
+    await expect(h.runtime.guardManagedGeneration(event, async () => { throw Error("missing host session") })).rejects.toThrow("missing host session")
+  })
+
+  it.each(["task", "session", "host"])("rejects %s drift across asynchronous host admission", async kind => {
+    const event = { sessionID: "ses_child", agent: "momo-worker", model: { providerID: "momo-qa", id: "momo-qa-model" }, baseURL: "https://one.invalid" }
+    const h = harness(undefined, undefined, async () => {
+      await Promise.resolve()
+      if (kind === "task") h.task.sessionID = "replacement"
+      if (kind === "session") h.sessions.set(event.sessionID, { ...h.sessions.get(event.sessionID)!, metadata: undefined })
+      if (kind === "host") event.baseURL = "https://two.invalid"
+    })
+    h.sessions.set(event.sessionID, { ...h.sessions.get(event.sessionID)!, model: event.model })
+    await expect(h.runtime.guardManagedGeneration(event, async () => h.sessions.get(event.sessionID)!)).rejects.toThrow("changed during admission")
+    expect(h.calls).toEqual([])
+  })
+
+  it("accepts a host default sentinel only without a configured override, never as an effort selection", async () => {
+    let unconfigured = true
+    const h = harness(undefined, undefined, async (_, model) => { expect(model.variant).toBeUndefined() }, undefined, async () => unconfigured)
+    const child = { ...h.sessions.get("ses_child")!, model: { ...h.task.model!, variant: "default" } }
+    const event = { sessionID: child.id, agent: child.agent!, model: child.model }
+    await h.runtime.guardManagedGeneration(event, async () => child)
+    unconfigured = false
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("assignment")
+    unconfigured = true
+    h.task.model = { ...h.task.model!, variant: "quick" }
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("assignment")
   })
 
   it("rejects a role that disappears after allocation and before the first prompt", async () => {

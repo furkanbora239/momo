@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import type {
   NativeCandidate,
   NativeDispatchFact,
+  NativeHostRequest,
   NativeDecisionRecord,
   NativeJevAnswer,
   NativeJevRequest,
@@ -125,7 +126,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return candidates
   }
 
-  async function checkTransport(expected: string | undefined, model: NativeModelRef, row?: NativeModelFacts) {
+  async function checkTransport(expected: string | undefined, model: NativeModelRef, row?: NativeModelFacts, host?: NativeHostRequest) {
     if (!isAssessedTransport(expected)) return transportUnavailable
     if (row) {
       const captured = deps.catalog.capturedTransport?.(row)
@@ -133,7 +134,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       if (captured !== expected) return transportChanged
     }
     let live: string | undefined
-    try { live = await deps.catalog.readTransport?.(model) }
+    try { live = await deps.catalog.readTransport?.(model, host) }
     catch { return transportUnavailable }
     if (!isAssessedTransport(live)) return transportUnavailable
     if (live !== expected) return transportChanged
@@ -520,19 +521,24 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     })
   }
 
-  async function checkDecisionTransport(record: NativeDecisionRecord, model: NativeModelRef, row?: NativeModelFacts) {
-    if (record.selected?.by !== "jev" && record.workerReplacementScope !== "retry_original") return
+  async function checkDecisionTransport(record: NativeDecisionRecord, model: NativeModelRef, row?: NativeModelFacts, host?: NativeHostRequest) {
+    if (record.selected?.by !== "jev" && record.workerReplacementScope !== "retry_original") {
+      // Caller choices aren't pinned to an old Jev assessment. Where the
+      // current transport is observable, the actual host request must match it.
+      const current = host && row && deps.catalog.capturedTransport?.(row)
+      return current && isAssessedTransport(current) ? checkTransport(current, model, row, host) : undefined
+    }
     if (!bindsTransport && record.assessedTransport === undefined) return
     if (record.workerReplacementScope === "retry_original") {
       const origin = byDecision.get(record.request.input.sourceDecisionID ?? "")
       if (origin?.selected?.by !== "jev") return
-      return checkTransport(origin.assessedTransport, model, row)
+      return checkTransport(origin.assessedTransport, model, row, host)
     }
-    return checkTransport(record.assessedTransport, model, row)
+    return checkTransport(record.assessedTransport, model, row, host)
   }
 
   async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef, role?: NativeRole,
-    launch?: { taskId: string; sessionId: string; continuation?: true;
+    launch?: { host?: NativeHostRequest; taskId: string; sessionId: string; continuation?: true;
       requirements?: Pick<NativeRouteInput, "requiredContextLength" | "requiredCapabilities"> }): Promise<void> {
     await ensureLoaded()
     const record = byDecision.get(decisionId)
@@ -549,7 +555,8 @@ export function createNativeRouter(deps: NativeRouterDeps) {
           JSON.stringify(launch.requirements.requiredCapabilities ?? []) !== JSON.stringify(record.request.input.requiredCapabilities ?? []))) {
         throw new Error("Native execution requirements do not match the recorded assignment")
       }
-      await assertDispatchCandidate(record, record.selected.role, model)
+      await assertDispatchCandidate(record, record.selected.role, model, launch.host)
+      if (byDecision.get(decisionId) !== record) throw new Error("Native decision changed during execution admission")
       return
     }
     const reason = await checkDecisionTransport(record, model)
@@ -587,7 +594,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return origin ? workerReplacementCandidates(origin, live, record.workerReplacementScope) : []
   }
 
-  async function assertDispatchCandidate(record: NativeDecisionRecord, role: NativeRole, model: NativeModelRef): Promise<NativeCandidate> {
+  async function assertDispatchCandidate(record: NativeDecisionRecord, role: NativeRole, model: NativeModelRef, host?: NativeHostRequest): Promise<NativeCandidate> {
     // Live routing constraints can change without affecting the transport fingerprint.
     const fresh = eligibleForRecordedDecision(record, await snapshot(record.request.input))
     const candidate = fresh.find(item => item.role === role && sameModel(item.model, model) && supportsAssignment(item.facts, model))
@@ -595,7 +602,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       if (record.topologyDecision?.source === "jev" && fresh.length && fresh.every(item => departmentRole(item.role) !== departmentRole(role))) throw new NativeAssessedTransportError("selected candidate is no longer available")
       throw new Error("selected candidate is no longer available")
     }
-    const bindingFailure = await checkDecisionTransport(record, candidate.model, candidate.facts)
+    const bindingFailure = await checkDecisionTransport(record, model, candidate.facts, host)
     if (bindingFailure) throw new NativeAssessedTransportError(bindingFailure)
     return candidate
   }
