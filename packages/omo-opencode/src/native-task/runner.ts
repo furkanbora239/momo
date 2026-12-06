@@ -106,7 +106,7 @@ export async function runNativeTask(
   } catch (error) {
     let failure = error
     if (firstLaunch && task.decisionId && task.sessionID && error instanceof NativeAssessedTransportError) {
-      const result = await deps.revalidateSelected?.(task.decisionId, task.parentSessionID, error).catch(revalidationError => {
+      const result = await deps.revalidateSelected?.(task.decisionId, task.parentSessionID, error, task.sessionID).catch(revalidationError => {
         failure = revalidationError
         return undefined
       })

@@ -68,7 +68,7 @@ export type NativeTaskRouter = {
     callerSessionID: string,
   ): Promise<NativeRouteResult>
   selectWorkerReplacement?(input: { decisionId: string; taskID: string; sessionID: string; callerSessionID: string; excludeProvider: boolean; retryOriginal?: true }): Promise<NativeRouteResult>
-  revalidateSelected?(decisionId: string, callerSessionID: string, denied?: import("../native-routing").NativeAssessedTransportError): Promise<NativeRouteResult>
+  revalidateSelected?(decisionId: string, callerSessionID: string, denied?: import("../native-routing").NativeAssessedTransportError, unsentSessionID?: string): Promise<NativeRouteResult>
   recordDispatch?(decisionId: string, dispatch: { taskId: string; sessionId: string; role: NativeTaskRole; model: NativeModelRef }, callerSessionID: string): Promise<void>
   recordOutcome?(decisionId: string, outcome: {
     model: NativeModelRef

@@ -8,7 +8,7 @@ export const transportUnavailable = "Jev finalist runtime transport identity is 
 export const transportChanged = "Jev finalist runtime transport changed; choose from refreshed candidates"
 
 export class NativeAssessedTransportError extends NativeJevAdmissionError {
-  constructor(readonly reason: typeof transportChanged | typeof transportUnavailable) {
+  constructor(readonly reason: typeof transportChanged | typeof transportUnavailable | "selected candidate is no longer available" | "Native child role is no longer registered as an installed momo agent") {
     super(reason)
   }
 }

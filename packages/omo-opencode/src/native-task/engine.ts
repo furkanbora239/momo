@@ -406,7 +406,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
         valid = true
         return
       }
-      const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID)
+      const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID, undefined, task.firstPrompt === "ready" ? task.sessionID : undefined)
       if (result === undefined) { valid = true; return }
       if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model) && result.model.variant === task.model?.variant) {
         if (task.sessionID === undefined) task.decisionId = result.decisionId

@@ -19,7 +19,7 @@ import { wireChoice, wireRows } from "./jev-test-wire"
 import { createJsonlNativeRouterStore } from "./jsonl-store"
 import { parseNativeLedgerRecord } from "./ledger-validation"
 import { createNativeRouter } from "./router"
-import type { NativeDecisionRecord, NativeLedgerRecord, NativeRouteInput } from "./types"
+import type { NativeDecisionRecord, NativeLedgerRecord, NativeRole, NativeRouteInput } from "./types"
 
 const alias = { providerID: "openai", id: "worker-alias" }
 const request = { decisionId: "stable-decision", kind: "task", parentRole: "orchestrator", rootSessionID: "root",
@@ -31,7 +31,7 @@ const model = { ...alias, name: "Fixture alias", modelID: "release-1", canonical
   cost: [{ input: 1, output: 2 }], limit: { context: 1000 } } satisfies ModelInfo
 const spare = { ...model, id: "backup", modelID: "release-2", canonical: "openai/release-2" }
 
-function fixture(ledgerPath?: string) {
+function fixture(ledgerPath?: string, listOwnedRoles?: () => Promise<ReadonlySet<NativeRole>>) {
   const stages: string[] = []
   const records: NativeLedgerRecord[] = []
   let current: ModelInfo = model
@@ -61,7 +61,7 @@ function fixture(ledgerPath?: string) {
     fetchImpl: (() => { throw new Error("Unexpected live discovery") }) as typeof fetch,
   })
   const deps = {
-    ...catalog, pool: { isAllowed: (ref: { id: string }) => allowed || ref.id !== alias.id },
+    ...catalog, listOwnedRoles, pool: { isAllowed: (ref: { id: string }) => allowed || ref.id !== alias.id },
     config: { disableCatalogResearch: true },
     store: { load: async () => ledger ? ledger.load() : [...records], append: async (record: NativeLedgerRecord) => {
       await ledger?.append(record)
@@ -74,7 +74,7 @@ function fixture(ledgerPath?: string) {
         const stage = Object.keys(questions)[0]!
         stages.push(stage)
         changeAt?.(stage)
-        const choice = stage === "candidate" ? wireRows(questions).find(([, row]) => row.model.id === alias.id)![0] : stage === "role" ? "worker" : stage === "effort" ? "quick" : "adequate"
+        const choice = stage === "candidate" ? wireRows(questions).find(([, row]) => row.model.id === alias.id)![0] : stage === "role" ? "worker" : stage === "topology" ? "direct" : stage === "effort" ? "quick" : "adequate"
         return { status: 200, body: { answers: { [stage]: wireChoice(questions, stage, choice, 0.95) },
           usage: { input_tokens: 100, output_tokens: 1 } } }
       },
@@ -441,3 +441,27 @@ test.each(["context", "capability", "effort", "receipt", "task requirements"] as
     await expect(restored(task, task.model!, true)).rejects.toThrow("recorded role")
   },
 )
+
+test.each([true, false])("only a proved unsent receipt can reopen its lane (explicit: %s)", async explicit => {
+  const roles = new Set<NativeRole>(["worker", "reviewer"])
+  const f = fixture(undefined, async () => roles)
+  const route = { ...request, topology: explicit ? "direct" as const : undefined }
+  expect(await f.router.route(route)).toMatchObject({ kind: "selected", role: "worker", topology: "direct" })
+  await f.router.recordDispatch(route.decisionId, { taskId: "task", sessionId: "original", model: alias, role: "worker" }, "root")
+  const stages = [...f.stages], before = f.latest()
+  roles.delete("worker")
+  const router = f.restart()
+  expect(await router.revalidateSelected(route.decisionId, "root")).toMatchObject({ kind: "unavailable" })
+  expect(f.latest()).toEqual(before)
+  const reopened = await router.revalidateSelected(route.decisionId, "root", undefined, "original")
+  if (explicit) {
+    expect(reopened.kind).toBe("unavailable")
+    expect(f.latest().topologyDecision?.lane).toBe("direct")
+  } else {
+    expect(reopened.kind).toBe("awaiting_selection")
+    expect(f.latest().topologyDecision).toBeUndefined()
+    expect(f.latest().choiceCandidates?.map(row => row.role)).toEqual(["reviewer", "reviewer"])
+    expect(await router.select(route.decisionId, alias, "reviewer", "root")).toMatchObject({ kind: "selected", topology: "department" })
+  }
+  expect(f.stages).toEqual(stages)
+})

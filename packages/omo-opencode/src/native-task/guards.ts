@@ -4,7 +4,7 @@ import type { NativeModelRef, NativeRouteResult, NativeTask, NativeTaskEngineOpt
 export function applyRoute(task: NativeTask, result: NativeRouteResult): void {
   task.routeStatus = "routed"
   if (result.kind === "awaiting_selection") {
-    task.topology = result.topology ?? task.topology
+    task.topology = result.topology
     task.topologyRationale = result.rationale
     task.state = "awaiting_selection"
     task.decisionId = result.decisionId
