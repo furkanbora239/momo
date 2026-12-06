@@ -153,8 +153,8 @@ capabilities:{tools:true,input:['text'],output:['text']},variants:[],time:{relea
 cost:cost?[{input:cost,output:cost+1,cache:{read:0,write:0}}]:[],limit:{context:32000,output:4096}}))});
 await ctx.provider.transform(editor=>{
 for(const row of editor.list())editor.remove(row.provider.id);
-add(editor,'qa-root','aisdk:@ai-sdk/openai-compatible',allowed+'/model/v1',[['root',1],['not-on-live-endpoint']]);
-add(editor,'qa-manager','aisdk:@ai-sdk/openai-compatible',allowed+'/manager/v1',[]);
+add(editor,'qa-root','@opencode/ai/providers/openai-compatible',allowed+'/model/v1',[['root',1],['not-on-live-endpoint']]);
+add(editor,'qa-manager','@opencode/ai/providers/openai-compatible',allowed+'/manager/v1',[]);
 const rows=[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],['outside-pool']];
 if(provider==='openai')add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[...rows,[bootstrap]]);
 else{
