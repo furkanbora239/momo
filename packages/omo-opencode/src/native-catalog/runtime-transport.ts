@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import { nativeEffortBindings } from "./effort-variants"
 
 const identifier = /^[a-zA-Z0-9@][a-zA-Z0-9@._:/+-]{0,255}$/
 const observableSettings = new Set(["baseURL", "baseUrl", "transport", "apiKey", "timeout", "headerTimeout", "chunkTimeout", "compaction"])
@@ -41,7 +42,9 @@ export function nativeRuntimeTransport(provider: ProviderInfo, model: ModelInfo)
   // Without a concrete endpoint the SDK may infer one from private options
   // that are not available as a resolved public transport.
   if (!providerLayer || !modelLayer || !(providerLayer[2] || modelLayer[2])) return
+  const efforts = nativeEffortBindings(model)
   return `v1:${createHash("sha256").update(JSON.stringify([
     provider.id, provider.integrationID ?? null, model.id, model.modelID, providerLayer, modelLayer,
+    ...(efforts.length ? [efforts] : []),
   ])).digest("hex")}`
 }

@@ -15,6 +15,8 @@ export type NativeTaskKind = "task" | "consultation"
 export interface NativeModelRef {
   readonly providerID: string
   readonly id: string
+  /** Exact OpenCode native variant when assigned for execution, not part of pool identity. */
+  readonly variant?: string
 }
 
 export interface NativeRouteInput {
@@ -62,6 +64,8 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly outputPricePerMillion?: number
   readonly contextLength?: number
   readonly toolCall?: boolean
+  /** Only observed native variants with supported effort controls. Missing is unknown. */
+  readonly effortVariants?: readonly string[]
   readonly inputModalities?: readonly string[]
   readonly outputModalities?: readonly string[]
   readonly capabilities?: readonly string[]
@@ -160,6 +164,8 @@ export interface NativeJevAnswer {
   /** On-demand task-specific veto, distinct from the conditional preference. */
   readonly modelAdequacy?: "adequate" | "inadequate" | "unknown"
   readonly probabilities: Readonly<Record<string, number>>
+  /** The offered alternatives in the final question, not full-menu odds. */
+  readonly probabilityScope?: "finalists" | "selected-role"
   readonly rationale?: string
   readonly lane?: "direct" | "department"
   readonly laneConfidence?: number

@@ -1,5 +1,6 @@
 import type { ModelInfo } from "@opencode/client"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts } from "./types"
+import { nativeEffortBindings } from "./effort-variants"
 
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
@@ -45,6 +46,7 @@ export function nativeModelFacts(
     ...(cost.output === undefined ? {} : { outputPricePerMillion: cost.output }),
     ...(contextLength === undefined ? {} : { contextLength }),
     toolCall: model.capabilities.tools,
+    ...(Array.isArray(model.variants) ? { effortVariants: nativeEffortBindings(model).map(variant => variant.id) } : {}),
     inputModalities: [...new Set(model.capabilities.input)].sort(),
     outputModalities: [...new Set(model.capabilities.output)].sort(),
     ...(capabilities.length === 0 ? {} : { capabilities }),
