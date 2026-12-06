@@ -165,6 +165,8 @@ export interface NativeJevAnswer {
   readonly confidence: number
   /** On-demand task-specific veto, distinct from the conditional preference. */
   readonly modelAdequacy?: "adequate" | "inadequate" | "unknown"
+  readonly prospectiveFit?: { readonly reportedConfidence: number; readonly adequateProbability: number }
+  readonly rankingConfidence?: number
   readonly probabilities: Readonly<Record<string, number>>
   /** The offered alternatives in the final question, not full-menu odds. */
   readonly probabilityScope?: "finalists" | "selected-role"
@@ -182,10 +184,11 @@ export interface NativeJevBillingBinding {
 }
 
 export interface NativeJev {
+  readonly requiresProspectiveFit?: true
   readonly billingBinding?: NativeJevBillingBinding
   /** Catalog warmup runs before the routing paid-call queue is acquired. */
   prepare?(request: NativeJevRequest): Promise<void> | void
-  choose(request: NativeJevRequest, audit?: NativeJevCallAudit, beforeAssessment?: (candidate: NativeCandidate) => Promise<void>): Promise<NativeJevAnswer>
+  choose(request: NativeJevRequest, audit?: NativeJevCallAudit, beforeAssessment?: (candidate: NativeCandidate) => Promise<string | undefined>): Promise<NativeJevAnswer>
 }
 
 export interface NativeJevCallAudit {

@@ -65,7 +65,7 @@ describe("source-backed pricing to Jev", () => {
           const freeKey = transmitted.find(([, row]) => row.model.id === "free-alias")![0]
           return { status: 200, body: { model: "local-fixture", answers: {
             candidate: wireChoice(questions, "candidate", freeKey, 0.99),
-            modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } },
+            modelAdequacy: wireChoice(questions, "modelAdequacy", "adequate", 0.99),
             lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
           }, usage: { input_tokens: 10, output_tokens: 2 } } }
         },

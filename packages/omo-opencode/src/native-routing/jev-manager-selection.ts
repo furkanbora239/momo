@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { NativeJevAdmissionError, type JevCallResult, type JevClient, type JevQuestionSet } from "@oh-my-opencode/decision-core"
 import { candidateKey } from "./candidate-ranking"
-import { modelAdequacyQuestions, nativeTaskBrief, validatedJevChoice, validatedModelAdequacy } from "./jev-choice"
+import { nativeTaskBrief, prospectiveFitQuestions, validatedJevChoice, validatedProspectiveFit } from "./jev-choice"
 import { nativeRoleDescriptions } from "./jev-staged-selection"
 import { NativeTopologyFailure, type NativeTopologyDecision } from "./topology-failure"
 import { compactCandidate, nativeJevWireFits, NATIVE_JEV_MAX_STAGES, NATIVE_JEV_MODELS_PER_BATCH } from "./jev-routing-wire"
@@ -30,7 +30,7 @@ export class NativeJevNoSelection extends Error {
 
 export async function selectNativeManager(
   client: JevClient, binding: NativeJevBillingBinding, request: NativeJevRequest,
-  beforeAssessment?: (candidate: NativeCandidate) => Promise<void> | void,
+  beforeAssessment?: (candidate: NativeCandidate) => Promise<string | undefined>,
   confidenceThreshold = 0.75,
 ): Promise<NativeJevAnswer> {
   const capturedAt = Date.now()
@@ -42,7 +42,7 @@ export async function selectNativeManager(
   let confidence = 1
   let partial: string | undefined
   const batchOutcomes: { stage: number; outcome: "no-viable" | "unresolved" | "nominated" }[] = []
-  const source = () => ({ contract: "native-manager-tournament-v2", stages, batchOutcomes })
+  const source = () => ({ contract: "native-manager-tournament-v3", stages, batchOutcomes })
   const sumUsage = () => ({
     inputTokens: stages.reduce((total, stage) => total + stage.result.usage.inputTokens, 0),
     outputTokens: stages.reduce((total, stage) => total + stage.result.usage.outputTokens, 0),
@@ -56,7 +56,14 @@ export async function selectNativeManager(
     return result
   }
   async function select(name: string, state: object, instructions: string, criteria: Record<string, string>) {
-    return validatedJevChoice(await ask(name, JSON.stringify(state), choice(name, instructions, criteria)), name, criteria)
+    let unresolved = "unresolved"
+    while (Object.hasOwn(criteria, unresolved)) unresolved += "_"
+    const options = { ...criteria, [unresolved]: "Insufficient evidence to nominate any option." }
+    const result = validatedJevChoice(await ask(name, JSON.stringify(state), choice(name,
+      `${instructions} Use unresolved if the available evidence does not support a nomination. Return a probability for every option.`, options)), name, options)
+    if (Object.keys(result.probabilities).length !== Object.keys(options).length) throw new Error(`Incomplete Jev ${name} probabilities`)
+    if (result.choice === unresolved) throw new NativeJevNoSelection("unresolved", source())
+    return result
   }
 
   try {
@@ -164,7 +171,7 @@ export async function selectNativeManager(
     partial = undefined
     // No runner-up rescue: a veto cannot turn a conditional preference for a
     // different model into sufficient evidence to dispatch it.
-    await beforeAssessment?.(selected.candidate)
+    const transportBinding = await beforeAssessment?.(selected.candidate)
     const finalist = { model: selected.candidate.model, ...selected.facts }
     const efforts = selected.facts.efforts
     let variant: string | undefined
@@ -176,11 +183,16 @@ export async function selectNativeManager(
       confidence = Math.min(confidence, effort.confidence)
     }
     const effectiveEffort = efforts?.find(option => option.id === variant)?.effective
-    const result = await ask("modelAdequacy", JSON.stringify({ ...task, lane, role, selectedCandidate: { ...finalist, variant, effectiveEffort } }), modelAdequacyQuestions)
-    const adequate = validatedModelAdequacy(result)
+    const result = await ask("modelAdequacy", JSON.stringify({
+      ...task, lane, role,
+      access: { ownership: nativeRoleDescriptions[role], project: "same project as caller", specificResources: "only as established in the brief" },
+      selectedCandidate: { ...finalist, transportBinding, variant, effectiveEffort: effectiveEffort ?? "no override" },
+    }), prospectiveFitQuestions)
+    const { verdict, ...prospectiveFit } = validatedProspectiveFit(result)
     return {
       role: selected.candidate.role, model: { ...selected.candidate.model, ...(variant === undefined ? {} : { variant }) },
-      confidence: Math.min(confidence, adequate.confidence), probabilities, modelAdequacy: adequate.choice,
+      confidence: Math.min(prospectiveFit.reportedConfidence, prospectiveFit.adequateProbability),
+      rankingConfidence: confidence, prospectiveFit, probabilities, modelAdequacy: verdict,
       probabilityScope: tournament ? "finalists" : "selected-role",
       lane, laneConfidence, topologyRationale: rationale, usage: sumUsage(),
       source: source(),

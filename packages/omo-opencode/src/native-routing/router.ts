@@ -29,6 +29,7 @@ const departmentRole = (role: NativeRole): boolean => role === "planner" || role
 export function createNativeRouter(deps: NativeRouterDeps) {
   const config = deps.config ?? {}
   const threshold = config.confidenceThreshold ?? 0.75
+  const prospective = deps.jev.requiresProspectiveFit === true
   const breakerLimit = config.breakerFailures ?? 3
   const breakerCooldownMs = config.breakerCooldownMs ?? 600_000
   const now = config.now ?? Date.now
@@ -302,6 +303,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
           const reason = await checkTransport(expected, finalist.model)
           if (reason) throw new NativeAssessedTransportError(reason)
           assessed = { candidate: finalist, transport: expected }
+          return expected
         } : undefined))
         rawResponse = audited.value
         billing = audited.receipt.usage
@@ -328,7 +330,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
         const bindingFailure = assessedTransportFailure(failure)
         const baseReason = judgment?.message ?? bindingFailure?.reason ?? (message === "jev monthly budget cap reached" || message === "jev circuit breaker is open" || message.startsWith("jev monthly spend is unknown") ? message : `jev unavailable: ${message}`)
         const recovered = topologyFromFailure(failure)
-        const lane = input.topology ?? ((recovered?.confidence ?? 0) >= threshold ? recovered?.lane : undefined)
+        const lane = input.topology ?? (!prospective && (recovered?.confidence ?? 0) >= threshold ? recovered?.lane : undefined)
         const topologyDecision = lane ? { lane, source: input.topology ? "caller" as const : "jev" as const, confidence: recovered?.confidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : recovered?.rationale } : undefined
         const live = await snapshot(input)
         const choices = lane ? live.filter(item => lane === "department" ? departmentRole(item.role) : !departmentRole(item.role)) : live
@@ -357,7 +359,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
       return { kind: "awaiting_selection", decisionId, reason: record.reason ?? "Jev unavailable", candidates: choices, topology: record.topologyDecision?.lane, rationale: record.topologyDecision?.rationale ?? (input.kind === "task" && input.parentRole === "orchestrator" ? "Objective topology is unknown; caller must choose ownership." : undefined) }
     }
     const answer = jevResult.answer
-    const topology = input.topology ?? (input.parentRole === "orchestrator" && input.kind === "task" &&
+    const topology = input.topology ?? (!prospective && input.parentRole === "orchestrator" && input.kind === "task" &&
       (answer.laneConfidence ?? answer.confidence) >= threshold ? answer.lane : undefined)
     const topologyDecision = topology ? { lane: topology, source: input.topology ? "caller" as const : "jev" as const, confidence: answer.laneConfidence, rationale: input.topology ? "Caller requested ownership topology for the full objective." : answer.topologyRationale } : undefined
     const refreshedCandidates = await snapshot(input)
@@ -376,23 +378,27 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
     const probabilities = answer.probabilities ?? {}
     const validConfidence = Number.isFinite(answer.confidence) && answer.confidence >= 0 && answer.confidence <= 1
-    const confidence = Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
+    const fit = answer.prospectiveFit
+    const confidence = prospective ? Math.min(fit?.reportedConfidence ?? NaN, fit?.adequateProbability ?? NaN)
+      : Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
+    const guard = prospective ? Math.max(0.75, threshold) : threshold
     const expectedLane = candidate && departmentRole(candidate.role) ? "department" : "direct"
     const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && activeRoles(input).includes(candidate.role) &&
       (input.requiredRole !== undefined ? answer.role === input.requiredRole : input.kind !== "consultation" ? answer.role !== "advisor" : answer.role === "advisor") &&
       answer.lane === expectedLane
-    const veto = answer.modelAdequacy !== undefined && answer.modelAdequacy !== "adequate"
+    const veto = (prospective || answer.modelAdequacy !== undefined) && answer.modelAdequacy !== "adequate"
     const bindingFailure = candidate && bindsTransport ? await checkTransport(jevResult.assessedTransport, candidate.model, candidate.facts) : undefined
     if (bindingFailure) {
       const record = { ...decision("awaiting_selection", bindingFailure), choiceCandidates: topologyCandidates }
       await setRecord(record)
       return routeResult(record)
     }
-    if (!decisionValid || veto || confidence < threshold) {
+    if (!decisionValid || veto || confidence < guard) {
       // Finalist odds are conditional, not zero probabilities for unasked
       // models/roles. Keep current eligible caller choices unscored.
       const uncertain = answer.probabilityScope ? topologyCandidates : rankUncertainCandidates(topologyCandidates, probabilities)
-      const reason = !decisionValid ? "jev returned an ineligible candidate" : veto ? `jev task adequacy is ${answer.modelAdequacy}` : `jev confidence ${confidence.toFixed(3)} is below ${threshold}`
+      const reason = !candidate ? "jev returned an ineligible candidate" : !decisionValid ? "jev returned an invalid assignment or missing fit evidence" :
+        veto ? `jev task adequacy is ${answer.modelAdequacy}` : `jev ${prospective ? "prospective fit " : ""}confidence ${confidence.toFixed(3)} is below ${guard}`
       const choices = uncertain.length ? uncertain : topologyCandidates.slice(0, 3)
       const record = { ...decision("awaiting_selection", reason), probabilities, choiceCandidates: choices }
       await setRecord(record)
@@ -400,9 +406,12 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     }
 
     const model = { ...candidate.model, ...(answer.model.variant === undefined ? {} : { variant: answer.model.variant }) }
-    const record = { ...decision("selected"), probabilities, selected: { role: candidate.role, model, by: "jev" as const } }
+    const selectedTopology = input.parentRole === "orchestrator" && input.kind === "task" ? answer.lane : topology
+    const record = { ...decision("selected"),
+      topologyDecision: topologyDecision ?? (selectedTopology ? { lane: selectedTopology, source: "jev" as const, confidence, rationale: answer.topologyRationale } : undefined),
+      probabilities, selected: { role: candidate.role, model, by: "jev" as const } }
     await setRecord(record)
-    return { kind: "selected", decisionId, role: candidate.role, model, topology, rationale: topologyDecision?.rationale }
+    return { kind: "selected", decisionId, role: candidate.role, model, topology: selectedTopology, rationale: record.topologyDecision?.rationale }
   }
 
   async function select(decisionId: string, modelRef: NativeModelRef, role: NativeRole, callerSessionID: string): Promise<NativeRouteResult> {

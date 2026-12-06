@@ -8,7 +8,7 @@ import { NativeTopologyFailure } from "./topology-failure"
 import type { NativeCandidate, NativeJev, NativeJevAnswer, NativeJevBillingBinding, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
 
 export function createNativeJevAdapter(client: JevClient, binding = nativeJevBillingBinding({})): NativeJev {
-  return { choose: (request, _audit, beforeAssessment) => selectNativeManager(client, binding, request, beforeAssessment) }
+  return { requiresProspectiveFit: true, choose: (request, _audit, beforeAssessment) => selectNativeManager(client, binding, request, beforeAssessment) }
 }
 
 function parseResponseBody(text: string): unknown {
@@ -152,10 +152,14 @@ export function createNativeJevBackend(deps: NativeJevBackendDeps): NativeJev {
   const binding = nativeJevBillingBinding(deps)
   return {
     billingBinding: binding,
+    requiresProspectiveFit: true,
     async choose(request, audit, beforeAssessment) {
       let finalist: NativeCandidate | undefined
       const execution = await executeAuditedNativeJev({ ...deps, maxAttempts: Math.min(deps.maxAttempts ?? 2, 2), session: request.input.rootSessionID },
-        (client) => selectNativeManager(client, binding, request, candidate => { finalist = candidate }, deps.confidenceThreshold), {
+        (client) => selectNativeManager(client, binding, request, async candidate => {
+          finalist = candidate
+          return await beforeAssessment?.(candidate)
+        }, deps.confidenceThreshold), {
           audit, routing: binding,
           beforeRequest: async () => {
             await deps.beforeRequest?.(request)

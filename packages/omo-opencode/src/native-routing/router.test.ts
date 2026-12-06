@@ -671,7 +671,7 @@ describe("native task routing", () => {
     const store = memoryStore([{ version: 1, type: "breaker", consecutiveFailures: 2, openUntil: 0 }])
     let guards = 0
     let http = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async (_url, _headers, body) => { http += 1; return { status: 200, body: { answers: { topology: wireChoice((body as { questions: JevQuestionSet }).questions, "topology", "direct") }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
     const models = Array.from({ length: 53 }, (_, index) => model(`model-${index}`))
     const result = await createNativeRouter({ ...deps({ store, models }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } }).route(input({ decisionId: "partial-guard" }))
     expect(result.kind === "awaiting_selection" ? result.reason : "").toContain("integration became inactive")
@@ -758,7 +758,7 @@ describe("native task routing", () => {
         const choice = wireRows(questions)[0]?.[0] ?? ""
         return {
           model: "jev-test",
-          answers: questions.modelAdequacy ? { modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } } } : questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : questions.role ? { role: { type: "choice", choice: "worker", confidence: 0.99, probabilities: { worker: 1 } } } : {
+          answers: questions.modelAdequacy ? { modelAdequacy: wireChoice(questions, "modelAdequacy", "adequate", 0.99) } : questions.topology ? { topology: wireChoice(questions, "topology", "direct", 0.99) } : questions.role ? { role: wireChoice(questions, "role", "worker", 0.99) } : {
             candidate: wireChoice(questions, "candidate", choice, 0.96),
           },
           usage: { inputTokens: 100, outputTokens: 20 },
@@ -816,7 +816,7 @@ describe("native task routing", () => {
             model: "jev-test",
             answers: {
               candidate: wireChoice(questions, "candidate", key, 0.96),
-              modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } },
+              modelAdequacy: wireChoice(questions, "modelAdequacy", "adequate"),
               lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
             },
             usage: { input_tokens: 100, output_tokens: 20 },
@@ -855,7 +855,7 @@ describe("native task routing", () => {
       getApiKey: () => "fixture-key",
       postJson: async (_url, _headers, body) => {
         const payload = body as { questions: JevQuestionSet }
-        if (payload.questions.candidate?.type !== "choice") return { status: 200, body: { answers: { modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 25, output_tokens: 5 } } }
+        if (payload.questions.candidate?.type !== "choice") return { status: 200, body: { answers: { modelAdequacy: wireChoice(payload.questions, "modelAdequacy", "adequate") }, usage: { input_tokens: 25, output_tokens: 5 } } }
         criteria = payload.questions.candidate.criteria
         rows = wireRows(payload.questions)
         const adequate = Object.entries(criteria).filter(([, serialized]) => {

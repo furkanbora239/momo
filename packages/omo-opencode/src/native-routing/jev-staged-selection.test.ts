@@ -15,7 +15,7 @@ function request(models: number, roles = ["planner", "executor", "reviewer", "wo
   return { decisionId: "boundary", input: { prompt: "boundary task", parentRole: roles.includes("planner") ? "orchestrator" : "planner", rootSessionID: "root", parentSessionID: "parent", kind: "task" }, allowedRoles: roles, candidates, knowledge: [], outcomes: [], instructions: "route" }
 }
 
-function fixture(preferredRole: string, target: number, lowStage?: string, malformedStage?: string, assess?: (state: string) => unknown) {
+function fixture(preferredRole: string, target: number, lowStage?: string, malformedStage?: string, assess?: (state: string) => unknown, abstainStage?: string) {
   const calls: { questions: JevQuestionSet; state: string }[] = []
   const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1,
     postJson: async (_url, _headers, body) => {
@@ -30,6 +30,7 @@ function fixture(preferredRole: string, target: number, lowStage?: string, malfo
         let choice = name === "role" ? preferredRole : name === "topology" ? ["planner", "executor", "reviewer"].includes(preferredRole) ? "department" : "direct" : `worker|fixture/model-${target}`
         if (name === "candidate") choice = entries.find(([, row]) => row.model.id === `model-${target}`)?.[0] ?? entries[0]![0]
         if (name === "modelAdequacy") choice = "adequate"
+        if (name === abstainStage) choice = "unresolved"
         if (name === malformedStage) choice = "outside-eligible-set"
         return [name, wireChoice(payload.questions, name, choice, name === lowStage ? 0.2 : 0.99)]
       }))
@@ -76,12 +77,18 @@ describe("Jev choice boundary", () => {
       const input = request(models)
       const facts = input.candidates.filter(candidate => candidate.role === "worker").map(candidate => candidate.facts)
       const brief = { prompt: "read a scanned receipt", scope: "image input", acceptance: "transcribe totals" }
-      const choice = (verdict: string, confidence = 0.98, probabilities = { [verdict]: 1 }) => ({ type: "choice", choice: verdict, confidence, probabilities })
+      const choice = (verdict: string, confidence = 0.98, probabilities = { [verdict]: 1 }) => ({
+        type: "choice", choice: verdict, confidence, probabilities: { adequate: 0, inadequate: 0, unknown: 0, ...probabilities },
+      })
       for (const scenario of [
         { target: 1, assessment: choice("adequate", 0.75), selected: true },
         { target: 1, assessment: choice("adequate", 0.749), reason: "confidence" },
+        { target: 1, assessment: choice("adequate", 0.8), threshold: 0.85, reason: "confidence" },
+        { target: 1, assessment: choice("adequate", 0.99, { adequate: 0.749, unknown: 0.251 }), threshold: 0, reason: "confidence" },
+        { target: 1, assessment: choice("adequate", 0.99, { adequate: 0.334, unknown: 0.333, inadequate: 0.333 }), reason: "confidence" },
+        { target: 1, assessment: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } }, reason: "Incomplete" },
         { target: 1, assessment: { type: "choice", choice: "adequate", probabilities: { adequate: 1 } }, reason: "no affirmative confidence", threshold: 0 },
-        { target: 1, assessment: choice("adequate"), lowStage: "candidate", reason: "confidence" },
+        { target: 1, assessment: choice("adequate"), lowStage: "candidate", selected: true },
         { target: 0, assessment: choice("unknown"), reason: "adequacy is unknown", threshold: 0 },
         { target: 1, assessment: choice("inadequate"), reason: "adequacy is inadequate" },
         { target: 1, assessment: choice("adequate", 0.99, { adequate: 0, unknown: 1 }), reason: "Contradictory" },
@@ -174,24 +181,26 @@ describe("Jev choice boundary", () => {
     })
   }
 
-  test("weak role confidence remains explicit caller selection with full eligibility recorded", async () => {
+  test("role abstention remains explicit caller selection without locking a tentative topology", async () => {
     const input = request(53)
-    const { backend } = fixture("worker", 52, "role")
+    const { backend, calls } = fixture("worker", 52, undefined, undefined, undefined, "role")
     const rows: NativeLedgerRecord[] = []
     const router = createNativeRouter({ jev: backend, catalog: { listAvailable: () => input.candidates.filter((candidate) => candidate.role === "worker").map((candidate) => candidate.facts) }, pool: { isAllowed: () => true }, knowledge: { get: (model) => ({ model, known: true }) }, outcomes: { list: () => [] }, store: { load: async () => [], append: async (row) => { rows.push(row) }, exportLines: async () => rows.map((row) => JSON.stringify(row)) } })
     const result = await router.route(input.input)
     expect(result.kind).toBe("awaiting_selection")
     if (result.kind !== "awaiting_selection") throw new Error("expected caller selection")
-    expect(result.candidates.length).toBeGreaterThan(0)
+    expect(result.candidates.length).toBe(424)
+    expect(result.topology).toBeUndefined()
+    expect(calls.flatMap(call => Object.keys(call.questions))).toEqual(["topology", "role"])
     const decision = rows.find((row) => row.type === "decision")
     expect(decision?.type === "decision" ? decision.request.candidates.length : 0).toBe(424)
-    expect(result.reason).toContain("confidence")
+    expect(result.reason).toContain("unresolved")
   })
 
   test("second-stage admission denial preserves first-stage input billing without retry", async () => {
     let guards = 0
     let http = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async (_url, _headers, body) => { http += 1; return { status: 200, body: { answers: { topology: wireChoice((body as { questions: JevQuestionSet }).questions, "topology", "direct") }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
     let failure: unknown
     try { await backend.choose(request(53)) } catch (error) { failure = error }
     if (!(failure instanceof NativeJevRequestError)) throw new Error("Expected native audit error")
@@ -206,13 +215,13 @@ describe("Jev choice boundary", () => {
 
   for (const lost of ["transport", "http"] as const) test(`later ${lost} attempt without receipt keeps total cost unknown`, async () => {
     let http = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 1, postJson: async () => {
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 1, postJson: async (_url, _headers, body) => {
       http += 1
       if (http > 1) {
         if (lost === "transport") throw new Error("fixture response lost after send")
         return { status: 400, body: { error: "fixture missing receipt" } }
       }
-      return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } }
+      return { status: 200, body: { answers: { topology: wireChoice((body as { questions: JevQuestionSet }).questions, "topology", "direct") }, usage: { input_tokens: 13, output_tokens: 5 } } }
     } })
     let failure: unknown
     try { await backend.choose(request(53)) } catch (error) { failure = error }
@@ -303,6 +312,69 @@ test("final model criteria retain bounded published model evidence without dupli
   expect(JSON.parse(Object.values(candidateCriteria([untrusted]))[0]!).published).toBeUndefined()
 })
 
+test.each(["fit", "wrong-role", "wrong-effort", "uncertain", "role-abstains", "effort-abstains"] as const)(
+  "relative nominations and exact prospective fit: %s", async scenario => {
+    const input = request(61)
+    const workers = input.candidates.filter(row => row.role === "worker").map(row => ({ ...row.facts,
+      transportModelID: `${row.model.id}-deployment`, contextLength: 16_000, capabilities: ["vision"],
+      effortVariants: ["brief", "deep"], effortOptions: [
+        { id: "brief", effective: { control: "reasoningEffort", value: "low" } },
+        { id: "deep", effective: { control: "reasoningEffort", value: "high" } },
+      ] as const,
+    }))
+    const brief = { prompt: "Edit the fixture reading the supplied image", scope: "fixture only", acceptance: "Run its focused test",
+      requiredContextLength: 8_000, requiredCapabilities: ["vision"] }
+    const stages: string[] = []
+    const records: NativeLedgerRecord[] = []
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => undefined, maxAttempts: 1,
+      async postJson(_url, _headers, body) {
+        const { questions, state } = body as { questions: JevQuestionSet; state: string }
+        const stage = Object.keys(questions)[0]!
+        stages.push(stage)
+        const rows = wireRows(questions)
+        const effort = scenario === "wrong-effort" ? "brief" : "deep"
+        const role = scenario === "wrong-role" ? "explore" : "worker"
+        if (stage === "modelAdequacy") {
+          expect(JSON.parse(state)).toMatchObject({ brief, lane: "direct", role, access: { project: "same project as caller" },
+            selectedCandidate: { transportModelID: "model-1-deployment", ctx: 16_000, variant: effort,
+              effectiveEffort: { control: "reasoningEffort", value: effort === "brief" ? "low" : "high" } } })
+          expect(JSON.parse(state).selectedCandidate.history).toBeUndefined()
+        }
+        const pick = stage === "candidate" ? rows.find(([, row]) => row.model.id === "model-1")?.[0] ?? rows[0]![0]
+          : stage === "topology" ? "direct" : stage === "role" ? scenario === "role-abstains" ? "unresolved" : role
+          : stage === "effort" ? scenario === "effort-abstains" ? "unresolved" : effort
+          : scenario === "fit" ? "adequate" : scenario === "uncertain" ? "unknown" : "inadequate"
+        const answer = wireChoice(questions, stage, pick, stage === "candidate" ? 0.44 : stage === "effort" ? 0.16 : 0.96)
+        if (stage === "candidate") {
+          for (const id of Object.keys(answer.probabilities)) answer.probabilities[id] = 0
+          for (const [id] of rows) answer.probabilities[id] = 1 / rows.length
+        }
+        return { status: 200, body: { answers: { [stage]: answer }, usage: { input_tokens: 10 } } }
+      },
+    })
+    const router = createNativeRouter({ jev: backend, catalog: { listAvailable: () => workers },
+      listOwnedRoles: async () => new Set(["worker", "planner", "explore"]),
+      pool: { isAllowed: model => model.id !== "model-0" }, knowledge: { get: () => undefined }, outcomes: { list: () => [] },
+      store: { load: async () => [...records], append: async record => { records.push(record) }, exportLines: async () => [] },
+    })
+    const result = await router.route({ ...input.input, ...brief })
+    if (scenario === "fit") {
+      expect(result).toMatchObject({ kind: "selected", role: "worker", model: { id: "model-1", variant: "deep" } })
+      const last = records.findLast(row => row.type === "decision")
+      expect(last).toMatchObject({ jevAnswer: { confidence: 0.96, rankingConfidence: 0.16,
+        prospectiveFit: { reportedConfidence: 0.96, adequateProbability: 1 } } })
+    } else {
+      expect(result.kind).toBe("awaiting_selection")
+      if (result.kind !== "awaiting_selection") throw new Error("expected caller selection")
+      expect(result.topology).toBeUndefined()
+      expect(new Set(result.candidates.map(row => row.role))).toEqual(new Set(["worker", "explore", "planner"]))
+      expect(result.candidates.every(row => row.model.id !== "model-0")).toBe(true)
+    }
+    const nominations = ["topology", "role", "candidate", "candidate", "candidate", "effort"]
+    expect(stages).toEqual(scenario === "role-abstains" ? nominations.slice(0, 2) : scenario === "effort-abstains" ? nominations : [...nominations, "modelAdequacy"])
+  },
+)
+
 test("noisy escaped multibyte facts trigger size-based recursive batching without losing eligible models", async () => {
   const input = request(50, ["worker"])
   const noisy = '猫"\\'.repeat(2_000)
@@ -389,7 +461,7 @@ test("a supported empty batch contributes no nominee or confidence penalty", asy
   const answer = await backend.choose(request(61, ["worker"]))
   expect(sizes).toEqual([60, 1, 1])
   expect(assessed).toEqual(["model-9"])
-  expect(answer).toMatchObject({ confidence: 0.97, modelAdequacy: "adequate", probabilityScope: "finalists",
+  expect(answer).toMatchObject({ confidence: 1, rankingConfidence: 0.97, modelAdequacy: "adequate", probabilityScope: "finalists",
     probabilities: { "worker|fixture/model-9": 1 } })
 })
 
@@ -397,10 +469,10 @@ test("confidence is measured only on the selected path; excluded or losing alter
   const { backend, sizes } = syntheticTournament(["nominate", "weak-nominee", "nominate"])
   const answer = await backend.choose(request(61, ["worker"]))
   expect(sizes).toEqual([60, 1, 2])
-  expect(answer.confidence).toBe(0.97)
+  expect(answer.rankingConfidence).toBe(0.97)
   expect(Object.keys(answer.probabilities)).toHaveLength(2)
   const weak = syntheticTournament(["weak-nominee", "nominate", "nominate"])
-  expect((await weak.backend.choose(request(61, ["worker"]))).confidence).toBe(0.3)
+  expect(await weak.backend.choose(request(61, ["worker"]))).toMatchObject({ rankingConfidence: 0.3, confidence: 1 })
 })
 
 test.each([
