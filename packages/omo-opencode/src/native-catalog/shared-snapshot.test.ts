@@ -1,6 +1,8 @@
 // MODIFIED: validate public catalog joins without provider credentials or inference.
 import { expect, test } from "bun:test"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import type { JevClient } from "@oh-my-opencode/decision-core"
+import { selectJobClassModel } from "../native-routing/job-class-selection"
 import { presentReferencePrice } from "./price-presentation"
 import { parseSharedCatalogSnapshot } from "./shared-snapshot"
 import { sharedSnapshotFacts } from "./shared-snapshot-facts"
@@ -57,4 +59,47 @@ test("rejects dangling or ambiguous rows even when other offers and scores look 
     { ...snapshot, aliases: [...snapshot.aliases, snapshot.aliases[0]] },
     { ...snapshot, aliases: [{ ...snapshot.aliases[0], sourceSHA256: "9".repeat(64) }, snapshot.aliases[1]] },
   ]) expect(() => parseSharedCatalogSnapshot(invalid)).toThrow()
+})
+
+test("bounded scores and task applicability reach both preference and task adequacy without proving ability", async () => {
+  const expanded = { ...snapshot, runs: [...runs,
+    ...[25, 37, 48].map((score, index) => ({ ...runs[0]!, score, benchmark: `fixture-${index}` })),
+    ...[1480, 1470, 1460].map((score, index) => ({ ...runs[1]!, score, benchmark: `fixture-${index}` })),
+  ] }
+  const reading = { snapshot: parseSharedCatalogSnapshot(expanded), source, checkedAt: Date.parse(asOf), stale: false,
+    manifest: { schemaVersion: 1 as const, asOf, sha256, bytes: 100, path: `snapshots/${sha256}.json` } }
+  const facts = sharedSnapshotFacts(reading, model, provider)!
+  const ref = { providerID: model.providerID, id: model.id }
+  const key = `worker|${ref.providerID}/${ref.id}`
+  const stages: unknown[] = []
+  const brief = { prompt: "Check a change against one acceptance test", scope: "Offline fixture", acceptance: "Report an observed failure" }
+  const client: JevClient = { async ask(state, questions) {
+    const [name] = Object.keys(questions)
+    const choice = { jobClass: "coding", role: "worker", candidate: key, modelAdequacy: "unknown" }[name!]
+    if (!choice) throw new Error("Unexpected stage")
+    const question = questions[name!]!
+    if (question.type !== "choice") throw new Error("Expected a choice")
+    if (name === "candidate" || name === "modelAdequacy") {
+      const data = JSON.parse(state)
+      expect(data.brief).toEqual(brief)
+      stages.push(name === "candidate" ? JSON.parse(question.criteria[key]!) : data.selectedCandidate)
+    }
+    return { answers: { [name!]: { type: "choice", choice, confidence: name === "candidate" ? 0.2 : 0.98, probabilities: { [choice]: 1 } } },
+      model: "fixture", usage: { inputTokens: 0, outputTokens: 0 }, costUsd: 0, latencyMs: 0 }
+  } }
+  await expect(selectJobClassModel(client, {
+    decisionId: "fixture", input: { ...brief, parentRole: "orchestrator", rootSessionID: "root", parentSessionID: "root", kind: "task", topology: "direct" },
+    allowedRoles: ["worker"], candidates: [{ role: "worker", model: ref, facts: { ...ref, available: true, ...facts }, knowledge: { model: ref, known: false } }],
+    knowledge: [], outcomes: [], instructions: "",
+  }, {
+    definitions: { version: "1", classifierVersion: "1", classes: [{ id: "coding", description: "Implementation" }] },
+    readClassMembership: () => [{ classId: "coding", suitability: "suitable", confidence: 0.98 }],
+  })).rejects.toMatchObject({ reason: "low_confidence" })
+  expect(stages).toHaveLength(2)
+  expect(stages[1]).toEqual(stages[0])
+  expect(stages[0]).toMatchObject({
+    pricesPerMillion: { input: "unknown", output: "unknown" }, capabilities: "unknown", knowledge: "unknown",
+    sharedCatalog: { benchmarkRuns: [[12, "livebench"], [25, "livebench"], [12, "arena"], [1480, "arena"]]
+      .map(([score, sourceID]) => expect.objectContaining({ score, sourceID, applicability: "unverified-runtime-configuration" })) },
+  })
 })
