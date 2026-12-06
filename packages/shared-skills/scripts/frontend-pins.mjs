@@ -11,12 +11,17 @@ export const sources = {
 export const attributionFile = "packages/shared-skills/skills/frontend/ATTRIBUTION.md";
 export const upstreamPath = (name) => `packages/shared-skills/upstreams/${name}`;
 export function stagedPins(root) {
-	return Object.fromEntries(Object.keys(sources).map((name) => {
-		const entry = execFileSync("git", ["ls-files", "--stage", "--", upstreamPath(name)], { cwd: root, encoding: "utf8" });
-		const pin = entry.match(/^160000 ([0-9a-f]{40}) 0\t/)?.[1];
+	const names = Object.keys(sources);
+	const entries = execFileSync("git", ["ls-files", "--stage", "-z", "--", ...names.map(upstreamPath)],
+		{ cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+	const pins = Object.fromEntries(names.map((name) => {
+		const entry = entries.find(entry => entry.endsWith(`\t${upstreamPath(name)}`));
+		const pin = entry?.match(/^160000 ([0-9a-f]{40}) 0\t/)?.[1];
 		if (!pin) throw new Error(`Missing staged gitlink: ${name}`);
 		return [name, pin];
 	}));
+	if (entries.length !== names.length) throw new Error("Ambiguous staged frontend gitlinks");
+	return pins;
 }
 
 export function synchronizedNotice(content, pins, digest) {
