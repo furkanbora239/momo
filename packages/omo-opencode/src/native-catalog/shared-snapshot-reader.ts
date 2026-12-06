@@ -1,8 +1,8 @@
 // MODIFIED: bounded download and durable last-good cache for the shared momo catalog.
 import { createHash, randomUUID } from "node:crypto"
-import { constants } from "node:fs"
-import { mkdir, open, rename, rm, writeFile } from "node:fs/promises"
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { Database } from "bun:sqlite"
 import { z } from "zod"
 
 const maxManifestBytes = 8 * 1024
@@ -70,21 +70,23 @@ async function download(response: Response, limit: number): Promise<Buffer> {
   }
 }
 
-async function readCacheFile(path: string): Promise<Buffer> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+function readCacheFile(path: string, priorStamp?: string): { stamp: string; bytes?: Buffer } {
+  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
-    const info = await file.stat()
+    const info = fstatSync(file)
     if (!info.isFile() || info.size < 1 || info.size > maxCacheBytes) throw new Error("Invalid shared catalog cache size")
+    const stamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+    if (stamp === priorStamp) return { stamp }
     const bytes = Buffer.alloc(info.size + 1)
     let offset = 0
     while (offset < bytes.length) {
-      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset)
+      const bytesRead = readSync(file, bytes, offset, bytes.length - offset, offset)
       if (!bytesRead) break
       offset += bytesRead
     }
     if (offset !== info.size) throw new Error("Shared catalog cache changed during read")
-    return bytes.subarray(0, offset)
-  } finally { await file.close() }
+    return { stamp, bytes: bytes.subarray(0, offset) }
+  } finally { closeSync(file) }
 }
 
 export function createSharedSnapshotReader<T extends Snapshot>(options: {
@@ -93,13 +95,16 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
   readonly decode: (input: unknown) => T
   readonly fetchImpl?: typeof fetch
   readonly now?: () => number
+  readonly onReject?: (reason: "manifest" | "snapshot" | "cache-read" | "cache-write") => void
 }) {
   const now = options.now ?? Date.now
   const sourceURL = (manifest: Manifest) => new URL(manifest.path, options.manifestURL).href
   let cache: Cache<T> | undefined
   let retryAt = -Infinity
   let pending: Promise<void> | undefined
-  let load: Promise<void> | undefined
+  let diskStamp: string | undefined
+  let diskValue: Cache<T> | undefined
+  let cacheRejectAt = -Infinity
 
   function validate(manifest: Manifest, payload: Buffer): T {
     if (Date.parse(manifest.asOf) > now() + maxClockSkewMs || payload.length !== manifest.bytes ||
@@ -109,31 +114,57 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
     return snapshot
   }
 
-  async function readDisk() {
+  function loadDisk() {
     try {
-      const metadata = cacheSchema.parse(json(await readCacheFile(options.cachePath)))
+      const { stamp, bytes } = readCacheFile(options.cachePath, diskStamp)
+      if (!bytes) return diskValue
+      diskStamp = stamp
+      diskValue = undefined
+      const metadata = cacheSchema.parse(json(bytes))
       if (metadata.manifestURL !== options.manifestURL || metadata.checkedAt > now() ||
-        metadata.payload.length !== Math.ceil(metadata.manifest.bytes / 3) * 4) return
+        metadata.payload.length !== Math.ceil(metadata.manifest.bytes / 3) * 4) throw new Error("Invalid shared catalog cache metadata")
       const payload = Buffer.from(metadata.payload, "base64")
       const snapshot = validate(metadata.manifest, payload)
-      return { ...metadata, payload, snapshot }
-    } catch {
+      diskValue = { ...metadata, payload, snapshot }
+      if (!cache || Date.parse(metadata.manifest.asOf) > Date.parse(cache.manifest.asOf) ||
+        (metadata.manifest.sha256 === cache.manifest.sha256 && metadata.checkedAt > cache.checkedAt)) {
+        cache = diskValue
+      }
+      return diskValue
+    } catch (error) {
       // Unreadable or invalid cache is a cache miss, never a source of facts.
-      return undefined
+      diskValue = undefined
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && now() >= cacheRejectAt) {
+        cacheRejectAt = now() + retryMs
+        options.onReject?.("cache-read")
+      }
     }
   }
 
-  async function save(value: Cache<T>) {
-    // A process that started earlier must not normally replace a newer revision.
-    const disk = await readDisk()
-    if (disk && Date.parse(disk.manifest.asOf) > Date.parse(value.manifest.asOf)) { cache = disk; return }
+  function save(value: Cache<T>) {
+    mkdirSync(dirname(options.cachePath), { recursive: true, mode: 0o700 })
+    // SQLite supplies an OS-owned crash-releasing lock; the public JSON cache
+    // remains a bounded atomic file. No network or awaits inside the lock.
+    const lock = new Database(`${options.cachePath}.lock.sqlite`, { create: true })
     const temporary = `${options.cachePath}.${randomUUID()}.tmp`
     try {
-      await mkdir(dirname(options.cachePath), { recursive: true, mode: 0o700 })
-      const { manifest, etag, checkedAt, payload } = value
-      await writeFile(temporary, JSON.stringify({ manifestURL: options.manifestURL, manifest, etag, checkedAt, payload: payload.toString("base64") }), { mode: 0o600, flag: "wx" })
-      await rename(temporary, options.cachePath)
-    } finally { await rm(temporary, { force: true }).catch(() => undefined) }
+      lock.exec("PRAGMA busy_timeout = 1000")
+      lock.transaction(() => {
+        const disk = loadDisk()
+        const at = Date.parse(value.manifest.asOf)
+        if (disk && (Date.parse(disk.manifest.asOf) > at ||
+          Date.parse(disk.manifest.asOf) === at && disk.manifest.sha256 !== value.manifest.sha256 ||
+          disk.manifest.sha256 === value.manifest.sha256 && disk.checkedAt > value.checkedAt)) return
+        const { manifest, etag, checkedAt, payload } = value
+        writeFileSync(temporary, JSON.stringify({ manifestURL: options.manifestURL, manifest, etag, checkedAt, payload: payload.toString("base64") }), { mode: 0o600, flag: "wx" })
+        renameSync(temporary, options.cachePath)
+        cache = value
+        diskStamp = undefined
+      }).immediate()
+    } finally {
+      lock.close()
+      rmSync(temporary, { force: true })
+    }
   }
 
   async function refresh() {
@@ -141,29 +172,36 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
     retryAt = now() + retryMs
     const signal = AbortSignal.timeout(4000)
     const fetcher = options.fetchImpl ?? fetch
-    const etag = cache?.etag
-    const request = { redirect: "error", credentials: "omit", cache: "no-store", signal } as const
-    const response = await fetcher(options.manifestURL, { ...request, headers: etag ? { "If-None-Match": etag } : undefined })
-    if (response.status === 304) {
-      if (!cache || !etag) throw new Error("Unexpected catalog not-modified response")
-      const validator = response.headers.get("etag")
-      if (validator !== null && validator.replace(/^W\//, "") !== etag.replace(/^W\//, "")) throw new Error("Catalog 304 validator changed")
-      cache = { ...cache, checkedAt: now() }
-    } else {
-      const manifest = schema.parse(json(await download(response, maxManifestBytes)))
-      if (cache && Date.parse(manifest.asOf) < Date.parse(cache.manifest.asOf)) throw new Error("Catalog snapshot rolled back")
-      const payload = manifest.sha256 === cache?.manifest.sha256 ? cache.payload :
-        await download(await fetcher(sourceURL(manifest), request), manifest.bytes)
-      const snapshot = validate(manifest, payload)
-      cache = { manifest, payload, snapshot, etag: etagSchema.safeParse(response.headers.get("etag")).data, checkedAt: now() }
-    }
-    await save(cache)
+    const base = cache
+    const etag = base?.etag
+    let phase: "manifest" | "snapshot" | "cache-write" = "manifest"
+    const request = { redirect: "manual", credentials: "omit", cache: "no-store", signal } as const
+    try {
+      const response = await fetcher(options.manifestURL, { ...request, headers: etag ? { "If-None-Match": etag } : undefined })
+      let candidate: Cache<T>
+      if (response.status === 304) {
+        if (!base || !etag) throw new Error("Unexpected catalog not-modified response")
+        const validator = response.headers.get("etag")
+        if (validator !== null && validator.replace(/^W\//, "") !== etag.replace(/^W\//, "")) throw new Error("Catalog 304 validator changed")
+        candidate = { ...base, checkedAt: now() }
+      } else {
+        const manifest = schema.parse(json(await download(response, maxManifestBytes)))
+        if (cache && (Date.parse(manifest.asOf) < Date.parse(cache.manifest.asOf) ||
+          Date.parse(manifest.asOf) === Date.parse(cache.manifest.asOf) && manifest.sha256 !== cache.manifest.sha256)) throw new Error("Catalog snapshot rolled back")
+        phase = "snapshot"
+        const payload = manifest.sha256 === cache?.manifest.sha256 ? cache.payload :
+          await download(await fetcher(sourceURL(manifest), request), manifest.bytes)
+        const snapshot = validate(manifest, payload)
+        candidate = { manifest, payload, snapshot, etag: etagSchema.safeParse(response.headers.get("etag")).data, checkedAt: now() }
+      }
+      phase = "cache-write"
+      save(candidate)
+    } catch { options.onReject?.(phase) }
   }
 
   return {
     async read(network = true): Promise<SharedSnapshotReading<T> | undefined> {
-      load ??= readDisk().then(value => { cache = value })
-      await load
+      loadDisk()
       if (network) {
         pending ??= refresh().catch(() => undefined).finally(() => { pending = undefined })
         await pending

@@ -28,7 +28,7 @@ async function fixture() {
   const reader = () => createSharedSnapshotReader({
     manifestURL: url, cachePath, decode, now: () => current,
     fetchImpl: Object.assign(async (requested: Parameters<typeof fetch>[0], init?: RequestInit) => {
-      expect(init?.redirect).toBe("error")
+      expect(init?.redirect).toBe("manual")
       expect(init?.credentials).toBe("omit")
       expect(new Headers(init?.headers).has("Authorization")).toBe(false)
       const path = new URL(String(requested)).pathname
@@ -101,4 +101,77 @@ test("rejects 304 without validated cache, and backs off without a secondary sou
   expect(await instance.read()).toBeUndefined()
   expect(await instance.read()).toBeUndefined()
   expect(requests).toEqual([["/catalog/manifest.json", null]])
+})
+
+test("Bun HTTP receives a real 304 without following redirects and persists the new check time", async () => {
+  const { cachePath } = await fixture(), first = pair(today, true)
+  let at = today, conditional = false, servedAssets = 0, redirect = false
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname.endsWith("/manifest.json")) {
+      if (redirect) return Response.redirect(new URL(first.manifest.path, request.url))
+      if (conditional) {
+        expect(request.headers.get("if-none-match")).toBe('"real"')
+        return new Response(null, { status: 304, headers: { etag: '"real"' } })
+      }
+      return Response.json(first.manifest, { headers: { etag: '"real"' } })
+    }
+    servedAssets++
+    return new Response(first.bytes)
+  } })
+  const reader = () => createSharedSnapshotReader({ cachePath, decode, manifestURL: `${server.url}manifest.json`, now: () => at })
+  try {
+    expect((await reader().read())?.checkedAt).toBe(today)
+    at += day; conditional = true
+    expect((await reader().read())?.checkedAt).toBe(at)
+    expect((await reader().read(false))?.checkedAt).toBe(at)
+    at += day; redirect = true
+    expect((await reader().read())?.checkedAt).toBe(at - day)
+    expect(servedAssets).toBe(1)
+  } finally { server.stop(true) }
+})
+
+test("older writer in another Bun process cannot overwrite a newer cache; offline readers reload", async () => {
+  const { cachePath } = await fixture(), older = pair(today, true), newer = pair(today + 1000, false)
+  const started = Promise.withResolvers<void>(), continueOlder = Promise.withResolvers<void>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const path = new URL(request.url).pathname
+    if (path === "/old/manifest.json") return Response.json(older.manifest)
+    if (path === `/old/${older.manifest.path}`) {
+      started.resolve()
+      await continueOlder.promise
+      return new Response(older.bytes)
+    }
+    if (path === "/manifest.json") return Response.json(newer.manifest)
+    return new Response(newer.bytes)
+  } })
+  const manifestURL = `${server.url}manifest.json`
+  const reader = () => createSharedSnapshotReader({ manifestURL, cachePath, decode, now: () => today + 1000 })
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { createSharedSnapshotReader } from ${JSON.stringify(import.meta.resolve("./shared-snapshot-reader.ts"))}
+    const [manifestURL, cachePath] = process.argv.slice(1)
+    const fetchImpl = (input, options) => fetch(new URL("old" + new URL(input).pathname, manifestURL), options)
+    const out = await createSharedSnapshotReader({ manifestURL, cachePath, fetchImpl, now: () => ${today + 1000}, decode: value => value }).read()
+    console.log(out?.manifest.sha256)
+  `, manifestURL, cachePath], { env: { PATH: process.env.PATH ?? "" }, stdout: "pipe", stderr: "inherit" })
+  const offline = reader()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("older writer did not reach HTTP fixture")), 3000)
+  })
+  try {
+    expect(await offline.read(false)).toBeUndefined()
+    await Promise.race([started.promise, timeout])
+    expect((await reader().read())?.manifest.sha256).toBe(newer.manifest.sha256)
+    continueOlder.resolve()
+    expect(await child.exited).toBe(0)
+    expect((await new Response(child.stdout).text()).trim()).toBe(newer.manifest.sha256)
+    expect((await reader().read(false))?.manifest.sha256).toBe(newer.manifest.sha256)
+    expect((await offline.read(false))?.manifest.sha256).toBe(newer.manifest.sha256)
+  } finally {
+    clearTimeout(timer)
+    continueOlder.resolve()
+    if (child.exitCode === null) child.kill()
+    await child.exited
+    server.stop(true)
+  }
 })
