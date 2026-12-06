@@ -175,3 +175,37 @@ test("older writer in another Bun process cannot overwrite a newer cache; offlin
     server.stop(true)
   }
 })
+
+test("concurrent readers share one failing HTTP refresh and keep the validated bytes", async () => {
+  const { cachePath } = await fixture(), first = pair(today, true)
+  let at = today, failures = 0
+  const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (!new URL(request.url).pathname.endsWith("manifest.json")) return new Response(first.bytes)
+    if (at === today) return Response.json(first.manifest, { headers: { etag: '"original"' } })
+    expect(request.headers.get("if-none-match")).toBe('"original"')
+    failures++
+    started.resolve()
+    await gate.promise
+    return new Response(null, { status: 503 })
+  } })
+  try {
+    const reader = createSharedSnapshotReader({ cachePath, decode, manifestURL: `${server.url}manifest.json`, now: () => at })
+    expect((await reader.read())?.snapshot).toEqual(first.snapshot)
+    const original = await readFile(cachePath, "utf8")
+    at += day
+    const initial = reader.read()
+    await Promise.race([started.promise, initial.then(() => { throw new Error("Expected held HTTP refresh") })])
+    const joined = [reader.read(), reader.read()]
+    gate.resolve()
+    for (const result of await Promise.all([initial, ...joined])) {
+      expect(result).toMatchObject({ snapshot: first.snapshot, checkedAt: today, stale: true })
+    }
+    expect((await reader.read())?.stale).toBe(true)
+    expect(failures).toBe(1)
+    expect(await readFile(cachePath, "utf8")).toBe(original)
+  } finally {
+    gate.resolve()
+    server.stop(true)
+  }
+})
