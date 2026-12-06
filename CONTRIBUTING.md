@@ -65,21 +65,18 @@ If English isn't your first language, don't worry! We value your contributions r
 ### Development Setup
 
 ```bash
-# Clone the repository (with the frontend provenance submodules)
-git clone --recurse-submodules https://github.com/furkanbora239/momo.git
+# Clone without downloading third-party histories.
+git clone https://github.com/furkanbora239/momo.git
 cd momo
-
-# If you cloned without --recurse-submodules, initialize them now (non-fatal offline):
-git submodule update --init --recursive
 
 # Install dependencies (bun only - never use npm/yarn)
 bun install
 
-# Build the project (materializes the frontend third-party references from the submodules)
+# Use `bun run build:fast` for server-only work; use this for complete packaging.
 bun run build
 ```
 
-> The frontend skill's brand / taste / ui-ux references are third-party content kept ONLY as pinned git submodules under `packages/shared-skills/upstreams/`. The repo contains zero committed copies; the build materializes them into `packages/shared-skills/skills/frontend/references/` (gitignored locally, shipped in the published package). `script/agent/setup.sh` runs the submodule init + materialize for you (both non-fatal, so an offline checkout still builds, just without the brand refs).
+> Full packaging materializes the frontend references without cloning Open Design. The 69 pinned Markdown documents are fetched, digest-checked, and cached per machine. The other three upstreams are initialized shallowly only for packaging. Third-party reference bodies are not committed to this repository.
 
 ### Testing Your Changes Locally
 
@@ -138,7 +135,7 @@ Then merge that pull request. This is the only way `main` advances.
 
 ## Development Environment
 
-`script/agent/setup.sh` is the single one-command bootstrap. It verifies Bun, Node, and git, warns if tmux is missing, runs `bun install`, initializes the frontend provenance submodules and materializes their references (both non-fatal so an offline checkout still builds), and builds when `dist/index.js` is missing or `OMO_AGENT_FORCE_BUILD=1` is set.
+`script/agent/setup.sh` verifies Bun, Node and git, installs dependencies and builds the OpenCode server without frontend downloads when `dist/index.js` is missing or `OMO_AGENT_FORCE_BUILD=1` is set. Set `OMO_AGENT_FULL_BUILD=1` for the full packaging path.
 
 | Harness | Wiring |
 | ------- | ------ |

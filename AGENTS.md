@@ -159,6 +159,10 @@ harness (`bunx oh-my-opencode run <msg>` or opencode) to confirm the change actu
 takes effect — a green typecheck is not behavioral proof. Use the `opencode-qa` skill
 for evidence (isolated XDG, no touching the real user opencode DB).
 
+Before QA worktrees or builds, follow [momo-disk-qa](.agents/skills/momo-disk-qa/SKILL.md).
+Do not recursively initialize submodules. Use `bun run build:fast` for routing and
+catalog QA; reserve frontend acquisition for full packaging checks.
+
 ### Branch strategy
 
 - `main`: protected stable snapshot (default branch; ruleset `protect-main`: `pull_request` + `non_fast_forward` + `deletion`; direct pushes rejected, GH013).
