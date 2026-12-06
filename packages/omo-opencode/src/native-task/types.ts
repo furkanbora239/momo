@@ -25,7 +25,7 @@ export type NativeTaskRole =
   | "catalog-researcher"
   | "advisor"
 
-export type NativeModelRef = { providerID: string; id: string }
+export type NativeModelRef = { providerID: string; id: string; variant?: string }
 export type NativeCandidate = {
   role: NativeTaskRole
   model: NativeModelRef

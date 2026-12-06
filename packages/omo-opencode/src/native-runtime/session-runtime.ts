@@ -12,7 +12,7 @@ type NativeSessionMetadata = {
   rootSessionID: string
   parentSessionID: string
   role: NativeTaskRole
-  model: { providerID: string; id: string }
+  model: { providerID: string; id: string; variant?: string }
 }
 
 export type NativeSessionRuntime = NativeTaskRuntime & {
@@ -96,7 +96,7 @@ export function createNativeSessionRuntime(input: {
       parentID: args.parentSessionID,
       title: `momo task ${args.taskID}`,
       agent: agentID,
-      model: { providerID: args.model.providerID, id: args.model.id },
+      model: { providerID: args.model.providerID, id: args.model.id, ...(args.model.variant === undefined ? {} : { variant: args.model.variant }) },
       location: { directory: parent.location.directory },
       metadata: { momoNativeTask: expected },
     })
@@ -395,7 +395,8 @@ export function createNativeSessionRuntime(input: {
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
     if (!knownTask && !metadata) return
     const task = knownTask ?? (metadata && await input.repository.get(metadata.taskID))
-    if (!task || task.sessionID !== session.id || !session.model || !task.model || !sameModel(session.model, task.model)) {
+    if (!task || task.sessionID !== session.id || !session.model || !task.model || !sameModel(session.model, task.model) ||
+        (task.role !== undefined && session.agent !== input.resolveOwnedAgentID(task.role))) {
       throw new Error("Native child session no longer matches its durable model assignment")
     }
     await input.beforeTaskTransport(task, session.model)
@@ -535,13 +536,14 @@ function sameMetadata(actual: NativeSessionMetadata | undefined, expected: Nativ
   return actual !== undefined && JSON.stringify(actual) === JSON.stringify(expected)
 }
 
-function isModel(value: unknown): value is { providerID: string; id: string } {
+function isModel(value: unknown): value is { providerID: string; id: string; variant?: string } {
   const record = asRecord(value)
-  return typeof record?.providerID === "string" && typeof record.id === "string"
+  return typeof record?.providerID === "string" && typeof record.id === "string" &&
+    (record.variant === undefined || typeof record.variant === "string")
 }
 
-function sameModel(actual: SessionInfo["model"], expected: { providerID: string; id: string }): boolean {
-  return actual?.providerID === expected.providerID && actual.id === expected.id
+function sameModel(actual: SessionInfo["model"], expected: { providerID: string; id: string; variant?: string }): boolean {
+  return actual?.providerID === expected.providerID && actual.id === expected.id && actual.variant === expected.variant
 }
 
 function isRole(value: unknown): value is NativeTaskRole {

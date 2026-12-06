@@ -122,13 +122,14 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     beforeModelRequest: admission.beforeModelRequest,
     beforeTaskTransport: async (task, model) => {
       if (!task.decisionId) throw new Error("Native child task has no recorded routing decision")
-      await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model)
+      await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model, task.role)
     },
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,
     resolveOwnedAgentID: (role) => activeOwnedIDs.has(`momo-${role}`) ? `momo-${role}` : undefined,
     verifySessionOwner: async (session) => {
       const local = await ctx.session.get({ sessionID: session.id })
-      if (local.id !== session.id || local.projectID !== session.projectID || local.parentID !== session.parentID || local.agent !== session.agent || local.location.directory !== session.location.directory || modelReference(local) !== modelReference(session)) {
+      if (local.id !== session.id || local.projectID !== session.projectID || local.parentID !== session.parentID || local.agent !== session.agent || local.location.directory !== session.location.directory || modelReference(local) !== modelReference(session) ||
+          local.model?.variant !== session.model?.variant) {
         throw new Error("Discovered OpenCode service does not own this active plugin session")
       }
     },

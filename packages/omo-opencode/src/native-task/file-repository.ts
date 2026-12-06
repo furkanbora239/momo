@@ -3,7 +3,7 @@ import { dirname } from "node:path"
 import { z } from "zod"
 import type { NativeTask, NativeTaskRepository } from "./types"
 
-const modelSchema = z.object({ providerID: z.string().min(1), id: z.string().min(1) })
+const modelSchema = z.object({ providerID: z.string().min(1), id: z.string().min(1), variant: z.string().min(1).optional() })
 const roleSchema = z.enum(["orchestrator", "planner", "executor", "reviewer", "worker", "explore", "librarian", "research", "catalog-researcher", "advisor"])
 const candidateSchema = z.object({ role: roleSchema, model: modelSchema }).passthrough()
 const taskSchema = z.object({

@@ -364,7 +364,7 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
       if (task.state !== "queued" || task.decisionId === undefined) return
       const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID)
       if (result === undefined) { valid = true; return }
-      if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model)) {
+      if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model) && result.model.variant === task.model?.variant) {
         if (task.sessionID === undefined) task.decisionId = result.decisionId
         await save(task)
         valid = true

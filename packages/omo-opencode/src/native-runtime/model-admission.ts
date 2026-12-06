@@ -74,7 +74,10 @@ export function createNativeModelAdmission(input: {
     const model = { providerID: session.model.providerID, id: session.model.id }
     const current = await input.catalog.catalog.listAvailable()
     const providers = await connected()
-    if (!current.some((item) => item.available && item.providerID === model.providerID && item.id === model.id)) input.reject("Native session model is no longer available")
+    if (!current.some((item) => item.available && item.providerID === model.providerID && item.id === model.id &&
+      (session.parentID === undefined || session.model?.variant === undefined || item.effortVariants?.includes(session.model.variant)))) {
+      input.reject("Native session model or selected effort is no longer available")
+    }
     // The root model is the user's /models selection; the pool governs children.
     if (session.parentID !== undefined && (!input.catalog.pool.isAllowed(model)
       || (session.agent === "momo-advisor" && !input.catalog.pool.isConsultationAllowed(model)))) input.reject("Native child model is no longer in its allowed pool")
