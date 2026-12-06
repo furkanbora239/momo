@@ -58,7 +58,7 @@ function fixture() {
         const stage = Object.keys((body as { questions: object }).questions)[0]!
         stages.push(stage)
         changeAt?.(stage)
-        const choice = stage === "candidate" ? `worker|${alias.providerID}/${alias.id}` : "adequate"
+        const choice = stage === "candidate" ? `worker|${alias.providerID}/${alias.id}` : stage === "role" ? "worker" : stage === "effort" ? "high" : "adequate"
         return { status: 200, body: { answers: { [stage]: { type: "choice", choice, confidence: 0.95, probabilities: { [choice]: 1 } } },
           usage: { input_tokens: 100, output_tokens: 1 } } }
       },
@@ -92,7 +92,7 @@ test("stable exact transport survives unrelated public refresh and durable reloa
   await f.router.assertExecutionTransport(request.decisionId, "root", alias)
   await f.router.recordDispatch(request.decisionId, { model: alias, role: "worker", taskId: "task", sessionId: "session" }, "root")
   expect(f.latest().selected?.sessionId).toBe("session")
-  expect(f.stages).toEqual(["candidate", "modelAdequacy"])
+  expect(f.stages).toEqual(["role", "candidate", "modelAdequacy"])
   const serialized = JSON.stringify({ records: f.records, snapshot: f.catalog.snapshot() })
   expect(serialized).not.toContain("never-persist-")
   expect(serialized).not.toContain("api.openai.com")
@@ -111,11 +111,11 @@ test.each([
   expect(await f.router.route(request)).toMatchObject({ kind: "awaiting_selection", reason: transportChanged,
     candidates: freshWorkers })
   expect(f.latest().selected).toBeUndefined()
-  expect(f.latest().jevUsage?.inputTokens).toBe(stages.length * 100)
-  expect(f.stages).toEqual([...stages])
+  expect(f.latest().jevUsage?.inputTokens).toBe((stages.length + 1) * 100)
+  expect(f.stages).toEqual(["role", ...stages])
   expect(await f.router.select(request.decisionId, alias, "worker", "root")).toMatchObject({ kind: "selected", model: alias })
   expect(f.latest().selected?.by).toBe("caller")
-  expect(f.stages).toEqual([...stages])
+  expect(f.stages).toEqual(["role", ...stages])
 })
 
 test("revoked admission stays ineligible, even with an exact transport", async () => {
@@ -125,6 +125,24 @@ test("revoked admission stays ineligible, even with an exact transport", async (
   expect(routed).toMatchObject({ kind: "awaiting_selection", reason: "jev returned an ineligible candidate" })
   if (routed.kind !== "awaiting_selection") throw new Error("Missing caller choices")
   expect(new Set(routed.candidates.map(candidate => candidate.model.id))).toEqual(new Set(["backup"]))
+})
+
+test("the native effort survives ledger reload and cannot be stripped or rebound", async () => {
+  const f = fixture()
+  f.changeModel({ variants: [{ id: "high", body: { reasoning_effort: "high" } }, { id: "low", body: { reasoning_effort: "low" } }] })
+  const selected = await f.router.route(request)
+  const model = { ...alias, variant: "high" }
+  expect(selected).toMatchObject({ kind: "selected", model })
+  expect(f.stages).toEqual(["role", "candidate", "effort", "modelAdequacy"])
+  expect(parseNativeLedgerRecord(f.latest())?.type).toBe("decision")
+  const resumed = f.restart()
+  expect(await resumed.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "selected", model })
+  await expect(resumed.assertExecutionTransport(request.decisionId, "root", alias, "worker")).rejects.toThrow("role, model and effort")
+  await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "explore")).rejects.toThrow("role, model and effort")
+  await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "worker")).resolves.toBeUndefined()
+  f.changeModel({ variants: [{ id: "high", body: { reasoning_effort: "low" } }] })
+  await expect(resumed.assertExecutionTransport(request.decisionId, "root", model, "worker")).rejects.toThrow(transportChanged)
+  expect(await resumed.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "awaiting_selection", reason: transportChanged })
 })
 
 test.each([
@@ -138,7 +156,7 @@ test.each([
   f.changeProvider(patch)
   expect(await f.router.route(request)).toMatchObject({ kind: "awaiting_selection", reason: transportUnavailable,
     candidates: freshWorkers })
-  expect(f.stages).toEqual(["candidate"])
+  expect(f.stages).toEqual(["role", "candidate"])
   expect(JSON.stringify(f.records)).not.toContain("never-persist-")
 })
 
@@ -155,7 +173,7 @@ test("queued task with a rebound provider does not allocate a session or call Je
   await engine.onEvent({ id: "slot-finished", sessionID: first.sessionID!, type: "execution.succeeded", result: "done" })
   expect(await engine.status(queued.id, "root")).toMatchObject({ state: "awaiting_selection", error: transportChanged })
   expect(runtime.starts).toHaveLength(1)
-  expect(f.stages).toEqual(["candidate", "modelAdequacy", "candidate", "modelAdequacy"])
+  expect(f.stages).toEqual(["role", "candidate", "modelAdequacy", "role", "candidate", "modelAdequacy"])
 })
 
 test("dispatch and final execution refuse an alias rebound after queued revalidation", async () => {
@@ -195,7 +213,7 @@ test("a first launch denied at prompt admission parks the task for explicit rese
   expect(selected).toMatchObject({ state: "running", model: { id: "backup" }, attempts: 1 })
   expect(sessions).toEqual([`session:${parked.id}:0`, `session:${parked.id}:1`])
   expect(prompts).toBe(1)
-  expect(f.stages).toEqual(["candidate", "modelAdequacy"])
+  expect(f.stages).toEqual(["role", "candidate", "modelAdequacy"])
 })
 
 test("historical Jev selections and future digest versions decode but do not auto-dispatch", async () => {
@@ -207,6 +225,6 @@ test("historical Jev selections and future digest versions decode but do not aut
     f.records.push(historic)
     const restarted = f.restart()
     expect(await restarted.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "awaiting_selection", reason: transportUnavailable })
-    expect(f.stages).toHaveLength(2)
+    expect(f.stages).toHaveLength(3)
   }
 })

@@ -643,7 +643,11 @@ describe("native task routing", () => {
     let denied = true
     let guardCalls = 0
     let httpCalls = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => { httpCalls += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } }, candidate: { type: "choice", choice: "worker|connected-provider/free", confidence: 1, probabilities: { "worker|connected-provider/free": 1 } }, modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 1, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => {
+      httpCalls += 1
+      return { status: 200, body: { answers: Object.fromEntries(Object.entries({ topology: "direct", role: "worker", candidate: "worker|connected-provider/free", modelAdequacy: "adequate" })
+        .map(([stage, choice]) => [stage, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }])), usage: { input_tokens: 1, output_tokens: 5 } } }
+    } })
     const router = createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } })
     for (let index = 0; index < 3; index += 1) {
       const result = await router.route(input({ decisionId: `unsent-${index}` }))
@@ -658,7 +662,7 @@ describe("native task routing", () => {
     denied = false
     const recovered = await createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } }).route(input({ decisionId: "after-reenable" }))
     expect(recovered.kind).toBe("selected")
-    expect(httpCalls).toBe(3)
+    expect(httpCalls).toBe(4)
   })
 
   test("later-stage admission rejection preserves both partial input billing and prior breaker state", async () => {
@@ -739,7 +743,7 @@ describe("native task routing", () => {
     expect(capturedSnapshots).toEqual([["snapshot-1"], ["snapshot-2"]])
   })
 
-  test("adapts full candidate facts into Jev criteria dictionaries and respects its lane answer", async () => {
+  test("projects the intact brief and sends models only for the chosen owner role", async () => {
     const models = [model("worker-model", { inputPricePerMillion: 0.15, outputPricePerMillion: 0.6, contextLength: 64_000, toolCall: true })]
     let capturedState = ""
     let capturedQuestions: JevQuestionSet = {}
@@ -753,7 +757,7 @@ describe("native task routing", () => {
         const choice = Object.keys(candidates).find((key) => key.startsWith("worker|"))!
         return {
           model: "jev-test",
-          answers: questions.modelAdequacy ? { modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } } } : questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : {
+          answers: questions.modelAdequacy ? { modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } } } : questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : questions.role ? { role: { type: "choice", choice: "worker", confidence: 0.99, probabilities: { worker: 1 } } } : {
             candidate: { type: "choice", choice, confidence: 0.96, probabilities: { [choice]: 1 } },
           },
           usage: { inputTokens: 100, outputTokens: 20 },
@@ -767,9 +771,10 @@ describe("native task routing", () => {
     const result = await router.route(input())
 
     expect(result.kind).toBe("selected")
-    expect(JSON.parse(capturedState).input).toEqual({ ...input(), decisionId: "decision-1" })
+    const { prompt, scope, acceptance } = input()
+    expect(JSON.parse(capturedState)).toMatchObject({ brief: { prompt, scope, acceptance }, role: "worker", lane: "direct" })
     expect(capturedQuestions.candidate?.type).toBe("choice")
-    expect(capturedQuestions.candidate?.type === "choice" ? Object.keys(capturedQuestions.candidate.criteria) : []).toHaveLength(5)
+    expect(capturedQuestions.candidate?.type === "choice" ? Object.keys(capturedQuestions.candidate.criteria) : []).toEqual(["worker|connected-provider/worker-model"])
     expect(capturedQuestions.topology).toBeUndefined()
   })
 
@@ -811,12 +816,11 @@ describe("native task routing", () => {
     const result = await backend.choose(request)
     expect(requestHeaders["x-opencode-session"]).toBe("root-session-42")
     expect(requestHeaders.Authorization).toBe("Bearer secret-api-key")
-    expect(JSON.stringify(requestBody)).toContain("full decision brief")
+    expect(JSON.parse((requestBody as { state: string }).state).brief.prompt).toBe(input().prompt)
     const sent = requestBody as { questions: { candidate: { criteria: Record<string, string> } } }
     const candidateCriteria = JSON.parse(sent.questions.candidate.criteria["worker|connected-provider/worker-model"]!) as Record<string, unknown>
-    expect(candidateCriteria.pricesPerMillion).toEqual({ input: 0, output: 0 })
-    expect(candidateCriteria.priceCurrency).toBe("USD")
-    expect(candidateCriteria.priceOrigin).toBe("https://provider.example/free-pricing")
+    expect(candidateCriteria.listed).toEqual([0, 0])
+    expect(candidateCriteria.rateSource).toBe("https://provider.example/free-pricing")
     expect(JSON.stringify(result.source)).toContain("root-session-42")
     expect(JSON.stringify(result.source)).toContain("[redacted]")
     expect(JSON.stringify(result.source)).not.toContain("secret-api-key")
@@ -832,16 +836,16 @@ describe("native task routing", () => {
         if (!payload.questions.candidate) return { status: 200, body: { answers: { modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 25, output_tokens: 5 } } }
         criteria = payload.questions.candidate.criteria
         const adequate = Object.entries(criteria).filter(([, serialized]) => {
-          const item = JSON.parse(serialized) as { pricesPerMillion: { input: number | string; output: number | string }; contextLength: number; toolCall: boolean }
-          return item.toolCall && item.contextLength >= 32_000 && item.pricesPerMillion.input !== "unknown" && item.pricesPerMillion.output !== "unknown"
+          const item = JSON.parse(serialized) as { listed?: [number | null, number | null]; ctx: number; tools: boolean }
+          return item.tools && item.ctx >= 32_000 && item.listed?.every(value => value !== null)
         })
         const selected = adequate.find(([key, serialized]) => {
-          const item = JSON.parse(serialized) as { pricesPerMillion: { input: number | string; output: number | string } }
-          return key.includes("free/") && item.pricesPerMillion.input === 0 && item.pricesPerMillion.output === 0
+          const item = JSON.parse(serialized) as { listed?: [number, number] }
+          return key.includes("free/") && item.listed?.[0] === 0 && item.listed[1] === 0
         }) ?? adequate.sort((left, right) => {
           const getCost = (value: string) => {
-            const item = JSON.parse(value) as { pricesPerMillion: { input: number | string; output: number | string } }
-            return Number(item.pricesPerMillion.input) + Number(item.pricesPerMillion.output)
+            const item = JSON.parse(value) as { listed: [number, number] }
+            return item.listed[0] + item.listed[1]
           }
           return getCost(left[1]) - getCost(right[1])
         })[0]
@@ -863,10 +867,9 @@ describe("native task routing", () => {
     })
 
     expect(result.model).toMatchObject({ providerID: "free", id: "free-model" })
-    expect(JSON.parse(criteria["worker|free/free-model"]!).priceCurrency).toBe("USD")
-    expect(JSON.parse(criteria["worker|free/free-model"]!).priceOrigin).toBe("https://provider.example/free")
-    expect(JSON.parse(criteria["worker|unknown/unknown-zero"]!).pricesPerMillion).toEqual({ input: "unknown", output: "unknown" })
-    expect(JSON.parse(criteria["worker|paid/paid-model"]!).pricesPerMillion).toEqual({ input: 0.2, output: 0.4 })
+    expect(JSON.parse(criteria["worker|free/free-model"]!).rateSource).toBe("https://provider.example/free")
+    expect(JSON.parse(criteria["worker|unknown/unknown-zero"]!).listed).toBeUndefined()
+    expect(JSON.parse(criteria["worker|paid/paid-model"]!).listed).toEqual([0.2, 0.4])
   })
 
   test("retains sanitized Jev HTTP status and error evidence on failures", async () => {

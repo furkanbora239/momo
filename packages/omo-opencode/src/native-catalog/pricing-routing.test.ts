@@ -76,11 +76,10 @@ describe("source-backed pricing to Jev", () => {
       })
 
       expect(selected.model).toMatchObject({ providerID: "fake", id: "free-alias" })
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).pricesPerMillion).toEqual({ input: 0, output: 0 })
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).priceCurrency).toBe("USD")
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).priceOrigin).toBe(source)
-      expect(JSON.parse(transmitted["worker|fake/paid-alias"]!).pricesPerMillion).toEqual({ input: 0.1, output: 0.3 })
-      expect(JSON.parse(transmitted["worker|fake/unknown-zero"]!).pricesPerMillion).toEqual({ input: "unknown", output: "unknown" })
+      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).listed).toEqual([0, 0])
+      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).rateSource).toBe(source)
+      expect(JSON.parse(transmitted["worker|fake/paid-alias"]!).listed).toEqual([0.1, 0.3])
+      expect(JSON.parse(transmitted["worker|fake/unknown-zero"]!).listed).toBeUndefined()
       expect(store.readPrice({ providerID: "fake", id: "free-alias" })?.source).toBe(source)
     } finally {
       rmSync(home, { recursive: true, force: true })

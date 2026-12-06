@@ -1,9 +1,5 @@
-import { NativeJevUsageError } from "./jev-usage"
-import { validatedJevChoice } from "./jev-choice"
 import { presentReferencePrice } from "../native-catalog/price-presentation"
-import { NativeTopologyFailure, type NativeTopologyDecision } from "./topology-failure"
-import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
-import type { NativeCandidate, NativeJevAnswer, NativeJevRequest } from "./types"
+import type { NativeCandidate } from "./types"
 
 export const JEV_CHOICE_LIMIT = 255
 
@@ -19,7 +15,6 @@ export const nativeRoleDescriptions: Readonly<Record<string, string>> = {
   "catalog-researcher": "Readonly catalog research worker; cannot delegate.",
   advisor: "Readonly consultation only; cannot delegate or consult.",
 }
-
 export function candidateCriteria(candidates: readonly NativeCandidate[]): Record<string, string> {
   return Object.fromEntries(candidates.map((candidate) => {
     const { facts, model, knowledge } = candidate
@@ -34,59 +29,4 @@ export function candidateCriteria(candidates: readonly NativeCandidate[]): Recor
     } : undefined
     return [key(candidate), JSON.stringify({ displayName: boundedText(facts.displayName, 160), family: boundedText(facts.family, 160), canonical: boundedText(facts.canonical, 256), published: publishedMetadata, role: candidate.role, model, pricesPerMillion: { input: facts.inputPricePerMillion ?? "unknown", output: facts.outputPricePerMillion ?? "unknown" }, priceCurrency: facts.priceCurrency ?? "unknown", priceOrigin: facts.priceOrigin ?? facts.priceSource ?? "unknown", priceLabel: "Listed rates, not verified account billing", referencePrice: presentReferencePrice(facts.referencePrice), sharedCatalog: facts.sharedCatalog ?? "unknown", contextLength: facts.contextLength ?? "unknown", toolCall: facts.toolCall ?? "unknown", capabilities: facts.capabilities ?? "unknown", inputModalities: facts.inputModalities ?? "unknown", outputModalities: facts.outputModalities ?? "unknown", knowledge: knowledge.known ? knowledge : "unknown" })]
   }))
-}
-
-/** Hierarchical conditional selection keeps every eligible model represented at each split. */
-export async function stagedNativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
-  const stages: { questionNames: string[]; result: JevCallResult }[] = []
-  let topologyDecision: NativeTopologyDecision | undefined
-  async function ask(questions: JevQuestionSet, context: Record<string, unknown> = {}) {
-    const result = await client.ask(JSON.stringify({ decisionId: request.decisionId, input: request.input, allowedRoles: request.allowedRoles, outcomes: request.outcomes, instructions: request.instructions, selectionStage: context }), questions)
-    stages.push({ questionNames: Object.keys(questions), result })
-    return result
-  }
-  try {
-    const rootTask = request.input.kind === "task" && request.input.parentRole === "orchestrator" && request.input.requiredRole === undefined
-    let lane: "direct" | "department" = request.input.topology ?? "direct"
-    let laneConfidence = 1
-    if (request.input.topology) topologyDecision = { lane, confidence: 1, rationale: "Caller requested ownership topology for the full objective." }
-    if (rootTask && request.input.topology === undefined) {
-      const lanes = { direct: "A bounded task one worker can complete and check.", department: "A lead owns the full objective across related phases, independent validation or iterative improvement." }
-      const result = await ask({ topology: { type: "choice", instructions: "Decide ownership for the intact objective before role and model selection.", criteria: lanes } })
-      const selected = validatedJevChoice(result, "topology", lanes)
-      lane = selected.choice as "direct" | "department"
-      laneConfidence = selected.confidence
-      topologyDecision = { lane, confidence: selected.confidence, rationale: `Jev assigned ${lane} ownership before role and model selection.` }
-    }
-    const eligible = rootTask ? request.candidates.filter(candidate => lane === "department" ? ["planner", "executor", "reviewer"].includes(candidate.role) : !["planner", "executor", "reviewer"].includes(candidate.role)) : request.candidates
-    if (!eligible.length) throw new Error(`no eligible ${lane} candidates`)
-    const roles = Object.fromEntries([...new Set(eligible.map((candidate) => candidate.role))].map((role) => [role, nativeRoleDescriptions[role] ?? role]))
-    const roleResult = await ask({ role: { type: "choice", instructions: "Choose the role whose runtime permissions meet the request.", criteria: roles } })
-    const role = validatedJevChoice(roleResult, "role", roles)
-    let confidence = Math.min(role.confidence, laneConfidence)
-    let candidates = eligible.filter((candidate) => candidate.role === role.choice)
-    while (candidates.length > JEV_CHOICE_LIMIT) {
-      const size = Math.ceil(candidates.length / JEV_CHOICE_LIMIT)
-      const groups = Array.from({ length: Math.ceil(candidates.length / size) }, (_, index) => candidates.slice(index * size, (index + 1) * size))
-      const criteria = Object.fromEntries(groups.map((group, index) => [`group-${index}`, `[${Object.values(candidateCriteria(group)).join(",")}]`]))
-      const result = await ask({ group: { type: "choice", instructions: "Choose the group containing the least costly adequate model. All models in each group are eligible; consider their full facts.", criteria } }, { role: role.choice, candidateCount: candidates.length })
-      const selected = validatedJevChoice(result, "group", criteria)
-      confidence = Math.min(confidence, selected.confidence)
-      candidates = groups[Number(selected.choice.slice("group-".length))]!
-    }
-    const criteria = candidateCriteria(candidates)
-    const result = await ask({ candidate: { type: "choice", instructions: "Choose the least costly model that can meet the request. Unknown price is not free, and unknown ability is not verified.", criteria } }, { role: role.choice, candidateCount: candidates.length })
-    const selected = validatedJevChoice(result, "candidate", criteria)
-    const candidate = candidates.find((item) => key(item) === selected.choice)!
-    return {
-      role: candidate.role, model: candidate.model, confidence: Math.min(confidence, selected.confidence), probabilities: selected.probabilities,
-      lane, laneConfidence,
-      topologyRationale: request.input.topology ? "Caller requested ownership topology for the full objective." : lane === "department" ? "Jev assigned the intact objective to a department before role and model selection." : "Jev assigned the bounded objective directly before role and model selection.",
-      source: { contract: "hierarchical-conditional-v1", probabilityScope: "selected-role-and-group", stages },
-      usage: { inputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.inputTokens, 0), outputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.outputTokens, 0), costUsd: stages.reduce((sum, stage) => sum + stage.result.costUsd, 0) },
-    }
-  } catch (error) {
-    const usage = stages.length ? { inputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.inputTokens, 0), outputTokens: stages.reduce((sum, stage) => sum + stage.result.usage.outputTokens, 0), costUsd: stages.reduce((sum, stage) => sum + stage.result.costUsd, 0) } : undefined
-    throw new NativeJevUsageError(topologyDecision ? new NativeTopologyFailure(error, topologyDecision) : error, usage)
-  }
 }

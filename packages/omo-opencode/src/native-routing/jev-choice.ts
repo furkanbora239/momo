@@ -10,6 +10,9 @@ export function validatedJevChoice(result: JevCallResult, name: string, criteria
   const entries = Object.entries(answer.probabilities)
   if (entries.length === 0 || entries.some(([entry, probability]) => !Object.hasOwn(criteria, entry) || !Number.isFinite(probability) || probability < 0 || probability > 1) ||
     !Object.hasOwn(answer.probabilities, answer.choice) || !hasValidProbabilityMass(entries.map(([, probability]) => probability))) throw new Error(`malformed Jev ${name} response`)
+  if (name !== "modelAdequacy" && (answer.confidence === 0 || entries.some(([, value]) => value > answer.probabilities[answer.choice]!))) {
+    throw new Error(`Contradictory or missing Jev ${name} confidence`)
+  }
   return answer
 }
 
