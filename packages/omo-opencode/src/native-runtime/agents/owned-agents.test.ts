@@ -1,7 +1,8 @@
+import * as fs from "node:fs"
 import { mkdtemp, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { installOwnedAgents, ownedAgentIds } from "./owned-agents"
 import retiredMarkdown from "../../../assets/native-agents/momo-catalog-researcher.md" with { type: "text" }
 
@@ -50,6 +51,38 @@ describe("owned native agent files", () => {
       await symlink(target, path)
       installOwnedAgents(directory)
       expect(await readlink(path)).toBe(target)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("restores a user replacement that raced with the retirement move", async () => {
+    const root = await mkdtemp(join(tmpdir(), "momo-retirement-race-"))
+    const directory = join(root, "agents")
+    const file = join(directory, "momo-catalog-researcher.md")
+    const temp = join(root, "replacement")
+    const replacement = "---\ndescription: User agent\nmode: all\n---\nUser body\n"
+    const rename = fs.renameSync
+    try {
+      await mkdir(directory)
+      await writeFile(file, retiredMarkdown)
+      await writeFile(temp, replacement)
+      let raced = false
+      const spy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (from === file) {
+          rename(temp, file)
+          raced = true
+        }
+        rename(from, to)
+      })
+      try {
+        expect(installOwnedAgents(directory).owned).not.toContain("momo-catalog-researcher")
+      } finally {
+        spy.mockRestore()
+      }
+      expect(raced).toBe(true)
+      expect(await readFile(file, "utf8")).toBe(replacement)
+      expect((await readdir(root)).filter(name => name.startsWith(".momo-retired-"))).toEqual([])
     } finally {
       await rm(root, { recursive: true, force: true })
     }

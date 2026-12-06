@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createNativeTaskEngine } from "./engine"
 import { createHarness } from "./engine.test-support"
+import { createFileNativeTaskRepository } from "./file-repository"
 const executor = { providerID: "test", id: "bound" }
 test("maintenance requires a binding and never invokes ordinary routing", async () => {
   const h = createHarness()
@@ -85,6 +89,27 @@ test("restart keeps maintenance interrupted for the idle queue and rechecks acti
   await restarted.reconcile()
   expect((await h.repository.get(task.id))?.state).toBe("running")
   expect(h.runtime.resumes).toHaveLength(1)
+})
+
+test("a legacy researcher decodes from disk but never dispatches with retirement policy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "momo-legacy-research-"))
+  try {
+    const path = join(root, "tasks.json")
+    const h = createHarness()
+    h.router.bindResearch = async (input, model) => ({ kind: "selected", decisionId: input.decisionId!, role: "catalog-researcher", model })
+    const task = await h.engine.createResearch({ prompt: "legacy maintenance", callerSessionID: "root", sourceDecisionID: "origin", executor })
+    await createFileNativeTaskRepository(path).save({ ...task, state: "queued", sessionID: undefined })
+    const restarted = createHarness()
+    const repository = createFileNativeTaskRepository(path)
+    const engine = createNativeTaskEngine({ repository, runtime: restarted.runtime, router: restarted.router, canRunMaintenance: async () => false })
+    expect(await repository.get(task.id)).toMatchObject({ requiredRole: "catalog-researcher", role: "catalog-researcher", maintenance: true })
+    await engine.reconcile()
+    expect(await repository.get(task.id)).toMatchObject({ role: "catalog-researcher", state: "queued" })
+    expect(restarted.runtime.starts).toEqual([])
+    expect(restarted.runtime.resumes).toEqual([])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 
