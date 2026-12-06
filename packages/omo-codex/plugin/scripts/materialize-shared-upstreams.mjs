@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -10,7 +11,6 @@ const sharedSkillsScripts = join(repoRoot, "packages", "shared-skills", "scripts
 const materializeScript = join(sharedSkillsScripts, "materialize-frontend-refs.mjs");
 
 const upstreamPaths = [
-	"packages/shared-skills/upstreams/open-design",
 	"packages/shared-skills/upstreams/taste-skill",
 	"packages/shared-skills/upstreams/ui-ux-pro-max",
 	"packages/shared-skills/upstreams/designpowers",
@@ -18,7 +18,7 @@ const upstreamPaths = [
 
 function initSubmodules({ strict }) {
 	try {
-		execFileSync("git", ["submodule", "update", "--init", "--recursive", ...upstreamPaths], {
+		execFileSync("git", ["submodule", "update", "--init", "--depth", "1", ...upstreamPaths], {
 			cwd: repoRoot,
 			stdio: "inherit",
 		});
@@ -32,9 +32,21 @@ function initSubmodules({ strict }) {
 }
 
 export async function materializeSharedUpstreams({ strict }) {
+	const { openDesignCommit, prepareOpenDesign, readOpenDesignCache } = await import(pathToFileURL(join(sharedSkillsScripts, "open-design-cache.mjs")).href);
+	if (strict) {
+		const entry = execFileSync("git", ["ls-files", "--stage", "packages/shared-skills/upstreams/open-design"], {
+			cwd: repoRoot, encoding: "utf8",
+		});
+		const attribution = readFileSync(join(sharedSkillsScripts, "../skills/frontend/ATTRIBUTION.md"), "utf8");
+		const declared = attribution.match(/Pinned upstream commit:\s*([0-9a-f]{40})/)?.[1];
+		if (!entry.startsWith(`160000 ${openDesignCommit} 0\t`) || declared !== openDesignCommit) {
+			throw new Error("Open Design gitlink, cache pin and attribution must match");
+		}
+	}
 	initSubmodules({ strict });
 	const { materializeFrontendRefs } = await import(pathToFileURL(materializeScript).href);
-	return materializeFrontendRefs({ strict });
+	const openDesign = strict ? await prepareOpenDesign() : readOpenDesignCache();
+	return materializeFrontendRefs({ strict, openDesign });
 }
 
 if (isCliEntry(import.meta.url)) {

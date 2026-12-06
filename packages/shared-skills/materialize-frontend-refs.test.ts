@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseFrontmatter } from "@oh-my-opencode/utils";
 import { isSkillMarkdownSourcePath, materializeFrontendRefs } from "./scripts/materialize-frontend-refs.mjs";
 import { brandStems, designpowersThirdPartyRelativePaths, frontendSkillRoot, tasteSkillArtifactFiles, thirdPartyRelativePaths, uiUxDbScripts, upstreamsRoot } from "./scripts/frontend-refs-manifest.mjs";
+import { readOpenDesignCache } from "./scripts/open-design-cache.mjs";
 
 type SkillFrontmatter = {
 	readonly name?: unknown
@@ -89,7 +90,7 @@ describe("materialize-frontend-refs", () => {
 
 	test("materialized brand reference is byte-identical to its upstream source", () => {
 		if (result.skipped) return;
-		const upstream = readFileSync(join(upstreamsRoot, "open-design", "design-systems", "apple", "DESIGN.md"), "utf8");
+		const upstream = readOpenDesignCache()?.get("design-systems/apple/DESIGN.md")?.toString("utf8");
 		const materialized = readFileSync(join(frontendSkillRoot, "references", "design", "apple.md"), "utf8");
 		expect(materialized).toBe(upstream);
 	});

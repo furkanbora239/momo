@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { frontendSkillRoot, thirdPartyMaterializeMap, upstreamsRoot } from "./frontend-refs-manifest.mjs";
+import { prepareOpenDesign, readOpenDesignCache } from "./open-design-cache.mjs";
 
 function upstreamPopulated(name) {
 	const dir = join(upstreamsRoot, name);
@@ -34,11 +35,18 @@ function materializedContent(relTarget, sourcePath) {
 	return content;
 }
 
-export function materializeFrontendRefs({ strict = false } = {}) {
+export function materializeFrontendRefs({ strict = false, openDesign = readOpenDesignCache() } = {}) {
 	const map = thirdPartyMaterializeMap();
 	const requiredUpstreams = new Set(Object.values(map).map((entry) => entry.upstream));
 
 	for (const upstream of requiredUpstreams) {
+		if (upstream === "open-design") {
+			if (openDesign) continue;
+			const message = "[materialize] verified Open Design document cache is missing (run bun run build:materialize-frontend)";
+			if (strict) throw new Error(message);
+			process.stderr.write(`${message}\n`);
+			return { materialized: 0, skipped: true };
+		}
 		if (upstreamPopulated(upstream)) continue;
 		const message = `[materialize] upstream submodule not initialized: ${upstream}`;
 		if (strict) throw new Error(`${message} (run: git submodule update --init packages/shared-skills/upstreams/${upstream})`);
@@ -52,22 +60,22 @@ export function materializeFrontendRefs({ strict = false } = {}) {
 	let materialized = 0;
 	for (const [relTarget, { upstream, source }] of Object.entries(map)) {
 		const sourcePath = join(upstreamsRoot, upstream, source);
-		if (!existsSync(sourcePath)) {
+		if (upstream !== "open-design" && !existsSync(sourcePath)) {
 			throw new Error(`[materialize] missing upstream source: ${upstream}/${source} for ${relTarget}`);
 		}
 		const targetPath = join(frontendSkillRoot, relTarget);
 		mkdirSync(dirname(targetPath), { recursive: true });
-		writeFileSync(targetPath, materializedContent(relTarget, sourcePath));
+		writeFileSync(targetPath, upstream === "open-design" ? openDesign.get(source) : materializedContent(relTarget, sourcePath));
 		materialized += 1;
 	}
 
-	process.stdout.write(`[materialize] wrote ${materialized} frontend reference files from submodules\n`);
+	process.stdout.write(`[materialize] wrote ${materialized} pinned frontend reference files\n`);
 	return { materialized, skipped: false };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const strict = process.argv.includes("--strict");
-	const result = materializeFrontendRefs({ strict });
+	const result = materializeFrontendRefs({ strict, openDesign: strict ? await prepareOpenDesign() : readOpenDesignCache() });
 	if (result.skipped && strict) process.exit(1);
 }
 
