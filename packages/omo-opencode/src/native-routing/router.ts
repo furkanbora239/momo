@@ -523,15 +523,22 @@ export function createNativeRouter(deps: NativeRouterDeps) {
   }
 
   async function assertExecutionTransport(decisionId: string, callerSessionID: string, model: NativeModelRef, role?: NativeRole,
-    launch?: { taskId: string; sessionId: string }): Promise<void> {
+    launch?: { taskId: string; sessionId: string; continuation?: true;
+      requirements?: Pick<NativeRouteInput, "requiredContextLength" | "requiredCapabilities"> }): Promise<void> {
     await ensureLoaded()
     const record = byDecision.get(decisionId)
     if (!record?.selected || record.request.input.parentSessionID !== callerSessionID ||
         !sameAssignment(record.selected.model, model) || (role !== undefined && record.selected.role !== role) ||
-        record.status !== "selected") throw new Error("Native execution does not match the recorded role, model and effort assignment")
+        (record.status !== "selected" && !(launch?.continuation && record.status === "awaiting_selection"))) {
+      throw new Error("Native execution does not match the recorded role, model and effort assignment")
+    }
     if (launch !== undefined) {
       if (record.selected.taskId !== launch.taskId || record.selected.sessionId !== launch.sessionId) {
         throw new Error("Native launch does not own the recorded dispatch receipt")
+      }
+      if (launch.requirements && (launch.requirements.requiredContextLength !== record.request.input.requiredContextLength ||
+          JSON.stringify(launch.requirements.requiredCapabilities ?? []) !== JSON.stringify(record.request.input.requiredCapabilities ?? []))) {
+        throw new Error("Native execution requirements do not match the recorded assignment")
       }
       await assertDispatchCandidate(record, record.selected.role, model)
       return

@@ -135,8 +135,9 @@ export type NativeTask = NativeTaskRequirements & {
   maintenance?: true
   model?: NativeModelRef
   firstPrompt?: "ready" | "sending" | "submitted"
+  resumePromptAttempt?: number
   dispatchStatus?: "pending" | "recorded" | "launch_pending" | "launch_denied"
-  outcomeStatus?: "pending" | "recorded"
+  outcomeStatus?: "pending" | "recorded" | "not_observed"
   routeStatus?: "pending" | "routed"
   startedAt?: number
   dispatchError?: string
@@ -188,8 +189,8 @@ export type NativeTaskEvent =
   | { id: string; type: "delivery.consumed"; sessionID: string; inboxID: string }
   | { id: string; type: "execution.started"; sessionID: string; sequence?: number }
   | { id: string; type: "execution.succeeded"; sessionID: string; sequence?: number; result?: string }
-  | { id: string; type: "execution.failed"; sessionID: string; sequence?: number; error: string }
-  | { id: string; type: "execution.interrupted"; sessionID: string; sequence?: number }
+  | { id: string; type: "execution.failed"; sessionID: string; sequence?: number; error: string; launchError?: true }
+  | { id: string; type: "execution.interrupted"; sessionID: string; sequence?: number; error?: string }
   | { id: string; type: "tool.started"; sessionID: string; toolID: string; toolName: string }
   | { id: string; type: "tool.finished"; sessionID: string; toolID: string }
   | { id: string; type: "progress"; sessionID: string; message: string }
@@ -209,8 +210,8 @@ export type NativeTaskRuntime = {
   createSession(input: { taskID: string; rootSessionID: string; parentSessionID: string; role: NativeTaskRole; model: NativeModelRef; replacement?: true; allocationGeneration?: number }): Promise<{ sessionID: string }>
   hasOriginalPrompt?(task: NativeTask): Promise<boolean>
   start(input: { sessionID: string; prompt: string; deadlineAt?: number }): Promise<void>
-  inspect(sessionID: string): Promise<{ state: "running" | "idle" | "interrupted" | "succeeded" | "failed" | "missing"; result?: string; error?: string; failureID?: string; failureModel?: NativeModelRef; failureAt?: number; rejectedBeforeWork?: true; failureRejection?: import("../native-catalog/model-continuity-evidence").NativeModelRejection; failureQuota?: import("../native-catalog/model-quota-evidence").NativeQuotaFailure; usage?: NativeTaskUsage }>
-  resume(input: { taskID: string; sessionID: string }): Promise<void>
+  inspect(sessionID: string): Promise<{ state: "running" | "idle" | "interrupted" | "succeeded" | "failed" | "missing"; result?: string; error?: string; modelRunObserved?: boolean; failureID?: string; failureModel?: NativeModelRef; failureAt?: number; rejectedBeforeWork?: true; failureRejection?: import("../native-catalog/model-continuity-evidence").NativeModelRejection; failureQuota?: import("../native-catalog/model-quota-evidence").NativeQuotaFailure; usage?: NativeTaskUsage }>
+  resume(input: { taskID: string; sessionID: string; persistAttempt?: (attempt?: number) => Promise<void> }): Promise<void>
   interrupt(input: { sessionID: string }): Promise<void>
   deliver(input: { parentSessionID: string; taskID: string; result: string }): Promise<void | NativeTaskDeliveryReceipt>
   inspectDelivery?(input: { parentSessionID: string; messageID: string }): Promise<"missing" | "admitted" | "delivered">

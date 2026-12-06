@@ -78,8 +78,8 @@ export function createNativeTaskControls(deps: TaskControlsOptions) {
       await deps.save(task)
       shouldPump = true
     })
-    const latest = await deps.get(taskID)
     if (shouldPump) await deps.pump()
+    const latest = await deps.get(taskID)
     if (latest.delivery?.status === "pending") await deliver(taskID)
     return deps.get(taskID)
   }
@@ -248,7 +248,12 @@ export function createNativeTaskControls(deps: TaskControlsOptions) {
       }
       return
     }
-    await deps.options.runtime.resume({ taskID: task.id, sessionID: task.sessionID })
+    await deps.options.runtime.resume({ taskID: task.id, sessionID: task.sessionID,
+      ...(deps.options.router.recordDispatch && deps.options.runtime.hasOriginalPrompt ? { persistAttempt: async (attempt?: number) => {
+        task.resumePromptAttempt = attempt
+        await deps.save(task)
+      } } : {}),
+    })
   }
 
   async function status(taskID: string, callerSessionID: string): Promise<NativeTask> {

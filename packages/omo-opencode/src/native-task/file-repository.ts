@@ -17,6 +17,8 @@ const taskSchema = z.object({
   usageError: z.string().optional(),
   state: z.enum(["awaiting_selection", "queued", "running", "waiting_question", "waiting_children", "succeeded", "failed", "cancelled", "interrupted"]),
   firstPrompt: z.enum(["ready", "sending", "submitted"]).optional(),
+  resumePromptAttempt: z.number().int().positive().optional(),
+  outcomeStatus: z.enum(["pending", "recorded", "not_observed"]).optional(),
   requiredContextLength: z.number().int().positive().optional(), requiredCapabilities: z.array(z.enum(nativeTaskCapabilities)).min(1).max(3).optional(),
   prompt: z.string(), scope: z.string().optional(), acceptance: z.string().optional(),
   createdAt: z.number(), updatedAt: z.number(), attempts: z.number().int().nonnegative(), progress: z.string().optional(),

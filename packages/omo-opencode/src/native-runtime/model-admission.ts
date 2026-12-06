@@ -1,7 +1,8 @@
 import type { JobClassificationBatch } from "../native-catalog/job-classification-codec"
 import type { SessionInfo } from "@opencode/client"
 import { isObsoleteNativeDiscoveryFailure, connectedNativeProviders, createNativeControlStores, resolveNativeCatalogHealthDirectory, type NativeCatalogAdapter, type NativeCatalogContext } from "../native-catalog"
-import type { NativeJevRequest } from "../native-routing"
+import type { createNativeRouter, NativeJevRequest } from "../native-routing"
+import type { NativeTask } from "../native-task"
 import { createProviderHealthStore } from "../shared/provider-health"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import { isModelAllowed } from "../shared/model-pool"
@@ -9,6 +10,18 @@ import { isOfficialPublicProvider, knownNativeAnonymousModel } from "../native-c
 import { isNativeModelProviderConnected } from "../native-catalog/provider-admission"
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import type { NativeModelRef } from "../native-routing"
+
+export function createNativeTaskTransportAdmission(router: Pick<ReturnType<typeof createNativeRouter>, "assertExecutionTransport">) {
+  return async (task: NativeTask, model: NativeModelRef, initialPrompt: boolean) => {
+    if (!task.decisionId || task.dispatchStatus !== "recorded" || !task.sessionID || !task.role) {
+      throw new Error("Native child task has no recorded dispatch receipt")
+    }
+    await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model, task.role, {
+      taskId: task.id, sessionId: task.sessionID, continuation: initialPrompt ? undefined : true,
+      requirements: { requiredContextLength: task.requiredContextLength, requiredCapabilities: task.requiredCapabilities },
+    })
+  }
+}
 
 export function createNativeModelAdmission(input: {
   context: NativeCatalogContext

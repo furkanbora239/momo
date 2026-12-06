@@ -228,6 +228,85 @@ describe("native V2 session runtime", () => {
     }
   })
 
+  it("never uses the original attempt's proof or replays an ambiguous replacement continuation", async () => {
+    const h = harness(undefined, undefined, async () => {})
+    const sessionID = h.task.sessionID!
+    h.sessions.set(sessionID, { ...h.sessions.get(sessionID)!, model: h.task.model })
+    h.task.decisionId = "replacement-decision"
+    await h.runtime.start({ sessionID, prompt: h.task.prompt })
+    const original = (h.calls.at(-1)!.input as { id: string }).id
+    h.task.failedWorkerAttempt = { model: h.task.model!, sessionID: "old", decisionId: "old-decision", failureID: "rejected", reason: "rate_limit", failedAt: 1 }
+    h.task.replacementStart = "issued"
+    await h.runtime.start({ sessionID, prompt: h.task.prompt })
+    const replacement = (h.calls.at(-1)!.input as { id: string }).id
+    expect(replacement).not.toBe(original)
+    h.calls.length = 0
+    const user = (id: string): SessionMessageInfo => ({ id, type: "user", text: "work", time: { created: 1 } })
+    h.setContext([user(original)])
+    const resume = () => h.runtime.resume({ taskID: h.task.id, sessionID, persistAttempt: async attempt => { h.task.resumePromptAttempt = attempt } })
+    await expect(resume()).rejects.toThrow("requires evidence of the original prompt")
+    expect(h.task.resumePromptAttempt).toBeUndefined()
+    expect(h.calls).toHaveLength(0)
+    h.setContext([user(replacement)])
+    await resume()
+    const resumed = (h.calls.at(-1)!.input as { id: string }).id
+    expect(h.task.resumePromptAttempt).toBe(1)
+    h.task.attempts++
+    await expect(resume()).rejects.toThrow("no confirmed interruption")
+    h.inbox.set(resumed, { id: resumed, sessionID, delivery: "queue" })
+    await resume()
+    expect(h.calls.filter(call => call.name === "prompt")).toHaveLength(1)
+  })
+
+  it.each(["resume", "children", "answer", "form"] as const)("runs final receipt guard for %s without issuing a denied request", async action => {
+    let admitted = false
+    let checks = 0
+    const h = harness(undefined, undefined, async (_task, _model, initial?: boolean) => {
+      checks++
+      expect(initial).toBe(false)
+      if (!admitted) throw new Error("live route requirements not met")
+    })
+    const sessionID = h.task.sessionID!
+    h.sessions.set(sessionID, { ...h.sessions.get(sessionID)!, model: h.task.model })
+    h.task.decisionId = "decision"
+    h.task.firstPrompt = "submitted"
+    if (action === "form") h.forms.set("ses_child:form_child", makeForm("form_child", sessionID, "Question"))
+    const run = () => action === "resume" ? h.runtime.resume({ taskID: h.task.id, sessionID })
+      : action === "children" ? h.runtime.continueParent({ sessionID, taskID: h.task.id, message: "children ready" })
+      : h.runtime.answer({ sessionID, questionID: h.task.question!.id, answer: "Yes" })
+    await expect(run()).rejects.toThrow("live route requirements not met")
+    expect(h.calls).toHaveLength(0)
+    admitted = true
+    await run()
+    expect(checks).toBe(2)
+    expect(h.calls.filter(call => ["prompt", "synthetic", "form.reply"].includes(call.name))).toHaveLength(1)
+  })
+
+  it("gates host-owned generations only for positively managed sessions", async () => {
+    let checked = 0
+    let available = false
+    const h = harness(undefined, undefined, async () => {
+      checked++
+      if (!available) throw new Error("required capability disappeared")
+    })
+    h.task.decisionId = "decision"
+    h.task.firstPrompt = "submitted"
+    const child = { ...h.sessions.get("ses_child")!, model: h.task.model }
+    const event = { sessionID: child.id, agent: child.agent!, model: h.task.model! }
+    const root = h.sessions.get("ses_root")!
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: root.id }, async () => root)
+    await h.runtime.guardManagedGeneration({ ...event, sessionID: "unrelated" }, async () => ({
+      ...child, id: "unrelated", metadata: undefined,
+    }))
+    expect(checked).toBe(0)
+    await expect(h.runtime.guardManagedGeneration(event, async () => { throw new Error("temporary session lookup failure") })).rejects.toThrow("no matching active assignment")
+    await expect(h.runtime.guardManagedGeneration({ ...event, model: { ...event.model, variant: "wrong" } }, async () => child)).rejects.toThrow("no matching active assignment")
+    await expect(h.runtime.guardManagedGeneration(event, async () => child)).rejects.toThrow("required capability disappeared")
+    available = true
+    await h.runtime.guardManagedGeneration(event, async () => child)
+    expect(checked).toBe(2)
+  })
+
   it("rejects a role that disappears after allocation and before the first prompt", async () => {
     let registered = true
     const h = harness(undefined, undefined, undefined, async () => registered)

@@ -10,6 +10,7 @@ import { createNativeTaskEngine } from "../native-task/engine"
 import { createFileNativeTaskRepository } from "../native-task/file-repository"
 import { FakeNativeTaskRuntime, MemoryNativeTaskRepository } from "../native-task/testing"
 import { createNativeSessionRuntime } from "../native-runtime/session-runtime"
+import { createNativeTaskTransportAdmission } from "../native-runtime/model-admission"
 import type { NativeV2Client } from "../native-runtime/v2-service-client"
 import { NativeAssessedTransportError, transportChanged, transportUnavailable } from "./assessed-transport"
 import { createNativeJevBackend } from "./jev-adapter"
@@ -346,12 +347,7 @@ test.each(["context", "capability", "ledger", "post-receipt context", "post-rece
           if (session.id !== root.id && scenario === "post-receipt context") loseContext()
           if (session.id !== root.id && scenario === "post-receipt capability") loseCapability()
         },
-        beforeTaskTransport: async (task, assigned, initialPrompt) => {
-          expect(initialPrompt).toBe(true)
-          expect(task.dispatchStatus).toBe("recorded")
-          await f.router.assertExecutionTransport(task.decisionId!, task.parentSessionID, assigned, task.role,
-            { taskId: task.id, sessionId: task.sessionID! })
-        },
+        beforeTaskTransport: createNativeTaskTransportAdmission(f.router),
       })
       const start = runtime.start
       runtime.start = async args => { starts++; await start(args) }
@@ -393,6 +389,7 @@ test.each(["context", "capability", "ledger", "post-receipt context", "post-rece
         expect(task.error).toContain(scenario === "ledger" ? forceLedgerRejection ? "EISDIR" : "EACCES" : "selected candidate is no longer available")
         expect(task.dispatchStatus).toBe(postReceipt ? "recorded" : "launch_denied")
         if (!postReceipt) expect(f.latest().selected?.sessionId).toBeUndefined()
+        expect(f.latest().outcome).toBeUndefined()
         if (scenario === "ledger") {
           if (forceLedgerRejection) {
             await rm(ledgerPath, { recursive: true })
@@ -411,5 +408,36 @@ test.each(["context", "capability", "ledger", "post-receipt context", "post-rece
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
+  },
+)
+
+test.each(["context", "capability", "effort", "receipt", "task requirements"] as const)(
+  "final continuation guard rejects %s without changing the bound decision", async scenario => {
+    const f = fixture()
+    const capabilities = { ...model.capabilities, input: ["text", "image"] } satisfies ModelInfo["capabilities"]
+    f.changeProvider({ package: "@opencode/ai/providers/openai" })
+    f.changeModel({ capabilities, variants: [{ id: "quick", settings: { reasoningEffort: "low" } }] })
+    const repository = new MemoryNativeTaskRepository()
+    const engine = createNativeTaskEngine({ repository, router: f.router, runtime: new FakeNativeTaskRuntime() })
+    const task = await engine.create({ callerSessionID: "root", prompt: "Inspect image", topology: "direct", requiredContextLength: 900, requiredCapabilities: ["vision"] })
+    expect(task).toMatchObject({ state: "running", dispatchStatus: "recorded", model: { variant: "quick" } })
+    const before = f.latest()
+    const admit = createNativeTaskTransportAdmission(f.restart())
+    if (scenario === "context") f.changeModel({ limit: { context: 500 } })
+    if (scenario === "capability") f.changeModel({ capabilities: model.capabilities })
+    if (scenario === "effort") f.changeModel({ variants: [] })
+    const attempted = scenario === "receipt" ? { ...task, sessionID: "foreign" } :
+      scenario === "task requirements" ? { ...task, requiredCapabilities: [] } : task
+    await expect(admit(attempted, task.model!, false)).rejects.toThrow(scenario === "receipt" ? "dispatch receipt" :
+      scenario === "task requirements" ? "requirements" : "selected candidate is no longer available")
+    expect(f.latest()).toEqual(before)
+    f.changeModel({ limit: model.limit, capabilities, variants: [{ id: "quick", settings: { reasoningEffort: "low" } }] })
+    await expect(admit(task, task.model!, false)).resolves.toBeUndefined()
+    // Recover a decision parked by legacy revalidation without granting the
+    // same exception to a first launch or a different session.
+    f.records.push({ ...before, status: "awaiting_selection" })
+    const restored = createNativeTaskTransportAdmission(f.restart())
+    await expect(restored(task, task.model!, false)).resolves.toBeUndefined()
+    await expect(restored(task, task.model!, true)).rejects.toThrow("recorded role")
   },
 )

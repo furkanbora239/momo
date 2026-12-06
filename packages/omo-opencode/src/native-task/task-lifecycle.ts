@@ -2,6 +2,7 @@ import { applyRoute, routeInput } from "./guards"
 import { handleNativeTaskEvent } from "./events"
 import { markNativeExecutionFailurePending } from "./failure-observation"
 import { errorText, isTerminal } from "./lifecycle"
+import { confirmOriginalSubmission } from "./runner"
 import type { NativeTask, NativeTaskEngineOptions, NativeTaskEvent } from "./types"
 
 type TaskLifecycleOptions = {
@@ -30,7 +31,7 @@ type TaskLifecycleOptions = {
 
 export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
   async function observeFailedTask(task: NativeTask): Promise<void> {
-    if (task.state !== "failed" || !task.sessionID || !deps.options.onExecutionFailure) return
+    if (task.state !== "failed" || !task.sessionID || !deps.options.onExecutionFailure || task.outcomeStatus === "not_observed") return
     await deps.withTaskLock(task.id, async () => {
       const current = await deps.get(task.id)
       if (current.error === undefined || current.failureObservationError !== undefined) return
@@ -81,25 +82,29 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
             return
           }
           const inspection = await deps.options.runtime.inspect(current.sessionID ?? "")
-          if (inspection.state === "running") {
-            if (deps.options.router.recordDispatch && !current.failedWorkerAttempt && current.firstPrompt !== "submitted") {
-              if (!await deps.options.runtime.hasOriginalPrompt?.(current)) {
-                await deps.finishFromInspection(current, { state: "failed", error: "Active session has no confirmed original prompt. Inspect before continuing." })
-                return
-              }
-              current.firstPrompt = "submitted"
-              await deps.save(current)
+          if (deps.options.router.recordDispatch && inspection.state !== "missing" &&
+              (inspection.state === "running" || current.failedWorkerAttempt && deps.options.runtime.hasOriginalPrompt) &&
+              (!current.failedWorkerAttempt || deps.options.runtime.hasOriginalPrompt) && current.firstPrompt !== "submitted") {
+            try { await confirmOriginalSubmission(current, deps.options.runtime) }
+            catch (error) {
+              current.outcomeStatus = "not_observed"
+              await deps.finishFromInspection(current, { state: "failed", error: errorText(error) })
+              return
             }
+            await deps.save(current)
+          }
+          if (inspection.state === "running") {
             if (current.state === "queued" && current.resumeInPlace === true) deps.inPlaceLeases.add(current.id)
             return
           }
           if (inspection.state === "succeeded") await deps.finishFromInspection(current, { state: "succeeded", result: inspection.result })
           else if (inspection.state === "failed") await deps.finishFromInspection(current, { state: "failed", error: inspection.error, result: inspection.result })
           else if (inspection.state === "missing") await deps.failMissingSession(current)
-          else if (current.replacementStart === "issued" && inspection.state === "idle") {
+          else if (current.replacementStart === "issued" && inspection.state === "idle" && !deps.options.runtime.hasOriginalPrompt) {
             await deps.finishFromInspection(current, { state: "failed", error: "Replacement launch could not be confirmed. Inspect the worker session before creating another task." })
           } else {
             current.state = "interrupted"
+            if (inspection.error !== undefined) current.error = inspection.error
             current.resumeInPlace = undefined
             current.waitForTaskID = undefined
             await deps.save(current)
@@ -235,7 +240,7 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
           return
         }
         const outcomePending = (current.state === "succeeded" || current.state === "failed") &&
-          current.outcomeStatus !== "recorded" && current.dispatchStatus !== "launch_denied"
+          current.outcomeStatus !== "recorded" && current.outcomeStatus !== "not_observed" && current.dispatchStatus !== "launch_denied"
         if (current.questionDelivery === "pending" || current.questionEscalationStatus === "pending" || current.childrenWakePending || current.dispatchStatus === "pending" || outcomePending || current.delivery?.status === "pending") {
           recoverableTaskIDs.add(current.id)
         }

@@ -5,7 +5,7 @@ import { readNativeToolCapabilities } from "./tool-capabilities"
 import { taskToolView } from "./task-tool-brief"
 import { NativeJevAdmissionError } from "@oh-my-opencode/decision-core"
 import { nativeJevApiKey } from "./jev-credentials"
-import { createNativeModelAdmission } from "./model-admission"
+import { createNativeModelAdmission, createNativeTaskTransportAdmission } from "./model-admission"
 import { z } from "zod"
 import { createNativeModelPolicyHealth } from "../native-catalog/model-policy-health"
 import { createNativeModelPolicyObserver } from "./model-policy-observer"
@@ -124,14 +124,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     client,
     repository,
     beforeModelRequest: admission.beforeModelRequest,
-    beforeTaskTransport: async (task, model, initialPrompt) => {
-      if (!task.decisionId) throw new Error("Native child task has no recorded routing decision")
-      if (initialPrompt && (task.dispatchStatus !== "recorded" || !task.sessionID)) {
-        throw new Error("Native child task has no recorded dispatch receipt")
-      }
-      await router.assertExecutionTransport(task.decisionId, task.parentSessionID, model, task.role,
-        initialPrompt && task.sessionID ? { taskId: task.id, sessionId: task.sessionID } : undefined)
-    },
+    beforeTaskTransport: createNativeTaskTransportAdmission(router),
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,
     resolveOwnedAgentID: (role) => activeOwnedIDs.has(`momo-${role}`) ? `momo-${role}` : undefined,
     isRegisteredOwnedAgent: async id => (await registeredAgents()).has(id),
@@ -150,6 +143,9 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       if (engine !== undefined) await engine.onEvent(event)
     },
   })
+  const generationGuard = await ctx.session.hook("model.request", event => sessionRuntime.guardManagedGeneration(
+    event, () => ctx.session.get({ sessionID: event.sessionID }),
+  ))
   const nativeEngine = createNativeTaskEngine({
     repository,
     router,
@@ -296,6 +292,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       clearInterval(watchdog)
       await iterator.return?.()
       await eventLoop
+      await generationGuard.dispose()
       await toolRegistration.dispose()
       await rpcRegistration.dispose()
       unregisterCatalog()

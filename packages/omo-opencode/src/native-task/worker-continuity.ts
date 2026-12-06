@@ -131,6 +131,7 @@ export function createWorkerContinuity(deps: {
     task.model = selection.model
     task.decisionId = selection.decisionId
     task.firstPrompt = undefined
+    task.resumePromptAttempt = undefined
     task.replacementStart = "pending"
     task.dispatchStatus = undefined
     task.dispatchError = undefined

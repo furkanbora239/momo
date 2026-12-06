@@ -121,6 +121,21 @@ test("an ambiguous launch fails with inspection guidance and never reruns on res
   expect(h.runtime.resumes).toHaveLength(0)
 })
 
+test("an interrupted replacement without its original submission cannot send a generic continuation", async () => {
+  const h = setup()
+  const task = await h.engine.create({ callerSessionID: "root", prompt: "Read the fixture" })
+  await h.engine.onEvent(failedEvent)
+  const existing = (await h.repository.get(task.id))!
+  await h.repository.save({ ...existing, state: "interrupted" })
+  const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => false })
+  const restarted = createNativeTaskEngine({ ...h.options, runtime })
+  await restarted.reconcile()
+  expect(h.calls).toEqual(["session-a", "session-b"])
+  expect(runtime.resumes).toHaveLength(0)
+  expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", error: expect.stringContaining("unconfirmed") })
+  expect(h.outcomes).toEqual({ "decision-a": "failure" })
+})
+
 test("missing terminal evidence expires without a second execution", async () => {
   const h = setup()
   const task = await h.engine.create({ callerSessionID: "root", prompt: "Read the fixture" })

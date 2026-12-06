@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { createNativeTaskEngine } from "./engine"
 import { createHarness } from "./engine.test-support"
+import { NativeContinuationDenied } from "./continuation"
 
 test("an unrelated pump cannot reserve an unassigned task while its route is pending", async () => {
   const h = createHarness()
@@ -97,3 +98,71 @@ test.each(["ready", "sending", "submitted-at-backend", "historic-empty", "histor
     else if (scenario !== "ready") expect(recovered).toMatchObject({ state: "failed", error: expect.stringContaining("unconfirmed") })
   },
 )
+
+test.each(["missing-original", "pre-send-denial"] as const)("a task failure is not a model outcome: %s", async scenario => {
+  const h = createHarness()
+  const outcomes: string[] = []
+  let sends = 0
+  const router = Object.assign(h.router, { recordDispatch: async () => {},
+    recordOutcome: async (_id: string, outcome: { result: string }) => { outcomes.push(outcome.result) },
+  })
+  const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => false })
+  runtime.start = async () => {
+    if (scenario === "pre-send-denial") throw new Error("catalog requirement disappeared before send")
+    sends++
+  }
+  const options = { repository: h.repository, runtime, router }
+  const task = await createNativeTaskEngine(options).create({ callerSessionID: "root", prompt: "fixture" })
+  if (scenario === "missing-original") sends = 0
+  const engine = createNativeTaskEngine(options)
+  await engine.reconcile()
+  await engine.checkWatchdogs()
+  expect(await engine.status(task.id, "root")).toMatchObject({ state: "failed", dispatchStatus: "recorded" })
+  expect(sends).toBe(0)
+  expect(runtime.resumes).toHaveLength(0)
+  expect(outcomes).toEqual([])
+})
+
+test("an interrupted receipt-bearing attempt can resume its original assignment after a temporary denial", async () => {
+  const h = createHarness()
+  let available = true
+  let invalidated = false
+  const route = { kind: "selected" as const, decisionId: "decision-1", role: "worker" as const, model: { providerID: "test", id: "model" } }
+  const router = Object.assign(h.router, { recordDispatch: async () => {},
+    revalidateSelected: async () => {
+      if (!available) invalidated = true
+      return invalidated ? { kind: "awaiting_selection" as const, decisionId: route.decisionId, reason: "assignment unavailable", candidates: [] } : route
+    },
+  })
+  const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => true })
+  runtime.resume = async args => {
+    if (!available) throw new NativeContinuationDenied("continuation failed live admission")
+    runtime.resumes.push(args)
+  }
+  const engine = createNativeTaskEngine({ repository: h.repository, router, runtime })
+  const task = await engine.create({ callerSessionID: "root", prompt: "fixture" })
+  await h.repository.save({ ...task, state: "interrupted", firstPrompt: "submitted" })
+  available = false
+  expect(await engine.resume(task.id, "root")).toMatchObject({ state: "interrupted" })
+  expect(runtime.resumes).toHaveLength(0)
+  available = true
+  expect(await engine.resume(task.id, "root")).toMatchObject({ state: "running", sessionID: task.sessionID })
+  expect(runtime.resumes).toHaveLength(1)
+})
+
+test.each([false, true])("backend model-run evidence (not just a submitted prompt) controls feedback: %s", async modelRunObserved => {
+  const h = createHarness()
+  const outcomes: string[] = []
+  const router = Object.assign(h.router, { recordDispatch: async () => {},
+    recordOutcome: async (_id: string, outcome: { result: string }) => { outcomes.push(outcome.result) },
+  })
+  const runtime = Object.assign(h.runtime, { hasOriginalPrompt: async () => true })
+  runtime.inspect = async () => ({ state: "failed", modelRunObserved })
+  const options = { repository: h.repository, runtime, router }
+  const engine = createNativeTaskEngine(options)
+  const task = await engine.create({ callerSessionID: "root", prompt: "fixture" })
+  await engine.onEvent({ type: "execution.failed", id: "failed", error: "failed request", sessionID: task.sessionID! })
+  await createNativeTaskEngine(options).reconcile()
+  expect(outcomes).toEqual(modelRunObserved ? ["failure"] : [])
+  expect(await h.repository.get(task.id)).toMatchObject({ state: "failed", outcomeStatus: modelRunObserved ? "recorded" : "not_observed" })
+})

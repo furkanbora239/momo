@@ -101,15 +101,27 @@ describe("native objective verdicts", () => {
 
   test("#given a cheap direct worker #when work is deficient #then revision stays in the direct lane", async () => {
     const h = fixture()
-    const root = await h.engine.create({ prompt: "Small fix", callerSessionID: "root" })
+    const constraints = Array.from({ length: 10 }, (_, i) => `Root constraint ${i + 1}.`)
+    const root = await h.engine.create({ prompt: "Small fix", callerSessionID: "root", requiredContextLength: 12_000,
+      requiredCapabilities: ["vision"], scope: "Fixture only", acceptance: "Run the focused check",
+      objective: { text: "Small fix", constraints } })
     await succeed(h, root.id)
     await h.engine.judge(root.id, "root", "completion", "revision_needed", root.id, [], ["One edge case remains"])
-    const revised = await h.engine.revise({ rootTaskID: root.id, callerSessionID: "root", sourceTaskID: root.id, revisionKey: "edge-r1", criterionIDs: ["completion"], prompt: "Fix edge case" })
+    const input = { rootTaskID: root.id, callerSessionID: "root", sourceTaskID: root.id, revisionKey: "edge-r1", criterionIDs: ["completion"], prompt: "Fix edge case" }
+    const revised = await h.engine.revise(input)
     expect(revised.rootTaskID).toBe(root.id)
     expect(revised.topology).toBe("direct")
     expect(revised.requiredRole).toBeUndefined()
     expect(revised.revisionEvidenceTaskID).toBe(root.id)
     expect(h.router.routeInputs[1]?.revisionOfTaskID).toBeUndefined()
+    expect(h.router.routeInputs[1]).toMatchObject({ requiredContextLength: 12_000, requiredCapabilities: ["vision"],
+      scope: "Fixture only", acceptance: "Run the focused check" })
+    expect(revised.objectiveContext?.constraints).toEqual(constraints)
+    expect(h.router.routeInputs[1]?.prompt).toContain(constraints.at(-1)!)
+    expect(h.runtime.starts.at(-1)?.prompt).toContain(constraints.at(-1)!)
+    h.runtime.callers.set("root", { role: "planner", rootSessionID: "root" })
+    await expect(h.engine.revise(input)).rejects.toThrow("root orchestrator")
+    expect(h.router.routeInputs).toHaveLength(2)
   })
 
   test("#given competing revision keys #when the first is active #then only one route is charged", async () => {
