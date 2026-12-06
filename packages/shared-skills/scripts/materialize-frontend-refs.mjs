@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { frontendSkillRoot, thirdPartyMaterializeMap, upstreamsRoot } from "./frontend-refs-manifest.mjs";
+import { brandStems, frontendSkillRoot, thirdPartyMaterializeMap, upstreamsRoot } from "./frontend-refs-manifest.mjs";
 import { readOpenDesignCache } from "./open-design-cache.mjs";
 
 function upstreamPopulated(name) {
@@ -71,6 +71,15 @@ export function materializeFrontendRefs({ strict = false, openDesign = readOpenD
 		materialized += 1;
 	}
 
+	if (strict) {
+		// Verify the packaged destinations independently of the copy loop's mapping.
+		for (const brand of brandStems) {
+			const expected = openDesign.get(`design-systems/${brand.replaceAll(".", "-")}/DESIGN.md`);
+			const output = readFileSync(join(frontendSkillRoot, "references/design", `${brand}.md`));
+			if (!expected || !output.equals(expected)) throw new Error(`Open Design package mismatch: ${brand}`);
+		}
+		process.stdout.write(`[materialize] byte-checked ${brandStems.length} Open Design destinations\n`);
+	}
 	process.stdout.write(`[materialize] wrote ${materialized} pinned frontend reference files\n`);
 	return { materialized, skipped: false };
 }

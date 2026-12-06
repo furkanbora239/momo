@@ -4,22 +4,22 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { brandStems } from "./frontend-refs-manifest.mjs";
 
-export const openDesignCommit = "6afe7eae156bfa29251a51fd0636649c257f7444";
-export const openDesignDigest = "4204efaaf0456ae213d8dd970adc937ab8b5e6e9a88ef24e56980f1ab6435f8c";
+export const pinFile = new URL("./open-design-pin.json", import.meta.url);
+export const { commit: openDesignCommit, digest: openDesignDigest } = JSON.parse(readFileSync(pinFile, "utf8"));
 export const openDesignPaths = brandStems
 	.map((brand) => `design-systems/${brand.replaceAll(".", "-")}/DESIGN.md`).sort();
 const maxFile = 128 * 1024;
 const maxCache = 3 * 1024 * 1024;
-const source = `https://raw.githubusercontent.com/nexu-io/open-design/${openDesignCommit}/`;
 
-export function verifyOpenDesign(files, paths = openDesignPaths, digest = openDesignDigest) {
+
+export function mappedDigest(files, paths = openDesignPaths) {
 	const hash = createHash("sha256");
 	for (const path of paths) {
 		const bytes = files.get(path);
-		if (!bytes || bytes.length > maxFile) return false;
+		if (!bytes?.length || bytes.length > maxFile) throw new Error(`Invalid Open Design input: ${path}`);
 		hash.update(`${path}\0${bytes.length}\0`).update(bytes);
 	}
-	return files.size === paths.length && hash.digest("hex") === digest;
+	return hash.digest("hex");
 }
 
 function cachePath() {
@@ -31,15 +31,16 @@ export function readOpenDesignCache(file = cachePath(), paths = openDesignPaths,
 	try {
 		if (statSync(file).size > maxCache) return null;
 		const entries = JSON.parse(readFileSync(file, "utf8"));
+		if (Object.keys(entries).length !== paths.length) return null;
 		const files = new Map(paths.map((path) => [path, Buffer.from(entries[path], "base64")]));
-		return verifyOpenDesign(files, paths, digest) ? files : null;
+		return mappedDigest(files, paths) === digest ? files : null;
 	} catch {
 		return null;
 	}
 }
 
-async function download(path, fetchFile) {
-	const response = await fetchFile(`${source}${path}`, {
+async function download(commit, path, fetchFile) {
+	const response = await fetchFile(`https://raw.githubusercontent.com/nexu-io/open-design/${commit}/${path}`, {
 		redirect: "error", signal: AbortSignal.timeout(15_000),
 	});
 	if (!response.ok || !response.body) throw new Error(`Open Design ${path}: HTTP ${response.status}`);
@@ -60,6 +61,17 @@ async function download(path, fetchFile) {
 	return Buffer.concat(chunks, size);
 }
 
+export async function downloadMapped(commit, paths = openDesignPaths, fetchFile = fetch) {
+	if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Invalid Open Design gitlink");
+	const files = new Map();
+	for (let offset = 0; offset < paths.length; offset += 8) {
+		const batch = paths.slice(offset, offset + 8);
+		const results = await Promise.all(batch.map((path) => download(commit, path, fetchFile)));
+		for (const [i, path] of batch.entries()) files.set(path, results[i]);
+	}
+	return files;
+}
+
 export async function prepareOpenDesign({
 	file = cachePath(), paths = openDesignPaths, digest = openDesignDigest, fetchFile = fetch,
 } = {}) {
@@ -68,13 +80,8 @@ export async function prepareOpenDesign({
 		process.stdout.write(`[open-design] verified cache hit; no download (${cached.size} documents)\n`);
 		return cached;
 	}
-	const files = new Map();
-	for (let offset = 0; offset < paths.length; offset += 8) {
-		const batch = paths.slice(offset, offset + 8);
-		const results = await Promise.all(batch.map((path) => download(path, fetchFile)));
-		for (const [i, path] of batch.entries()) files.set(path, results[i]);
-	}
-	if (!verifyOpenDesign(files, paths, digest)) throw new Error("Open Design document digest mismatched");
+	const files = await downloadMapped(openDesignCommit, paths, fetchFile);
+	if (mappedDigest(files, paths) !== digest) throw new Error("Open Design document digest mismatched");
 	const bytes = JSON.stringify(Object.fromEntries([...files].map(([path, data]) => [path, data.toString("base64")])));
 	if (Buffer.byteLength(bytes) > maxCache) throw new Error("Open Design cache exceeds byte limit");
 	mkdirSync(join(file, ".."), { recursive: true });

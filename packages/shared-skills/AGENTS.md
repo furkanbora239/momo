@@ -39,7 +39,7 @@ The Open Design gitlink is a provenance pin, not a checkout requirement. Full
 packaging fetches the mapped documents at that commit and verifies a SHA-256
 digest over sorted paths, byte lengths and raw bodies. The shared cache lives
 under `${XDG_CACHE_HOME:-$HOME/.cache}/momo/open-design`. A pin update must update
-the gitlink, ATTRIBUTION and cache constants together. Ordinary QA never needs
+the gitlink, ATTRIBUTION and `scripts/open-design-pin.json` together. Ordinary QA never needs
 to initialize Open Design.
 
 The `frontend` skill's brand / taste-skill / ui-ux-db / designpowers references are third-party content. Under the DMCA-safe model the repo holds ZERO committed copies; each upstream is a pinned git submodule under `upstreams/<name>` (NOT under `skills/`, so it never lands in the tarball), and the build materializes the referenced files path-mapped into `skills/frontend/references/{design,ui-ux-db,designpowers/vendor}`. File bodies are copied verbatim, except materialized `SKILL.md` frontmatter may normalize an unquoted single-line `description:` scalar into a JSON-quoted YAML string so Codex/OpenCode frontmatter parsing stays deterministic; the description text itself is unchanged.
@@ -55,7 +55,7 @@ open-design verified cache + three shallow upstream submodules
 
 - The materialized files are GITIGNORED (`skills/frontend/.gitignore`) so they are never committed; a `skills/frontend/.npmignore` overrides that `.gitignore` for npm pack so the materialized refs DO ship. The lazycodex marketplace sync is a raw file copy and ships whatever is on disk after the plugin build materialized it.
 - The §5 project-original design docs (`README.md`, `_INDEX.md`, `aside.md`, `design-system-architecture.md`, `react-dev-tooling-skill.md`) and all of `references/perfection/*` stay committed (un-ignored in `.gitignore`).
-- ATTRIBUTION pins each upstream's SHA (`Pinned upstream commit:`); `script/update-frontend-upstreams.mjs` bumps the submodules + rewrites the pins (`--check` verifies pins == submodule HEAD, no network). `provenance-gate.test.ts` fails CI if any third-party path is committed, the materialize set is missing, or a pin drifts. `materialize-frontend-refs.test.ts` covers the allowed `SKILL.md` description quoting normalization.
+- ATTRIBUTION pins each upstream's SHA (`Pinned upstream commit:`); `script/update-frontend-upstreams.mjs` reads the staged gitlinks (`--check` verifies the notice and cache configuration offline). To bump Open Design without a checkout, stage the reviewed SHA with `git update-index --cacheinfo 160000,<SHA>,packages/shared-skills/upstreams/open-design`, then run `node script/update-frontend-upstreams.mjs --refresh`. This downloads only the mapped files at that SHA and derives their digest before rewriting the notice and cache configuration. Review and stage both files alongside the gitlink. `provenance-gate.test.ts` fails CI if any third-party path is committed, the materialize set is missing, or a pin drifts. `materialize-frontend-refs.test.ts` covers the allowed `SKILL.md` description quoting normalization.
 - Default `script/agent/setup.sh` only builds the OpenCode server and does not fetch frontend assets. Full package builds use strict materialization so CI/publish ship all references.
 
 ## CONSUMERS

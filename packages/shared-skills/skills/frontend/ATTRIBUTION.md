@@ -31,6 +31,7 @@ directory name, e.g. `linear.app` -> `linear-app`).
 
 - Source: https://github.com/nexu-io/open-design
 - Pinned upstream commit: 6afe7eae156bfa29251a51fd0636649c257f7444
+- Mapped document SHA-256: 4204efaaf0456ae213d8dd970adc937ab8b5e6e9a88ef24e56980f1ab6435f8c
 - Copyright 2026 Open Design contributors
 - Licensed under the Apache License, Version 2.0 (the "License"); you may not use these
   files except in compliance with the License. You may obtain a copy of the License at:

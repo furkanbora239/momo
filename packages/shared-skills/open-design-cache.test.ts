@@ -26,7 +26,7 @@ test("verified downloads work offline and tampered files are rejected", async ()
 			...options, fetchFile: async () => { throw new Error("offline"); },
 		});
 		expect(cached.get(path)?.toString()).toBe(text);
-		writeFileSync(file, "{}");
+		writeFileSync(file, JSON.stringify({ [path]: Buffer.from("wrong but valid base64").toString("base64") }));
 		expect(readOpenDesignCache(file, [path], digest)).toBeNull();
 		rmSync(file);
 		await expect(prepareOpenDesign({

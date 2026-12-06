@@ -31,9 +31,9 @@ export function initSubmodules({ strict, root = repoRoot }) {
 }
 
 export async function materializeSharedUpstreams({ strict }) {
-	const { openDesignCommit, prepareOpenDesign, readOpenDesignCache } = await import(pathToFileURL(join(sharedSkillsScripts, "open-design-cache.mjs")).href);
+	const { openDesignCommit, openDesignDigest, prepareOpenDesign, readOpenDesignCache } = await import(pathToFileURL(join(sharedSkillsScripts, "open-design-cache.mjs")).href);
 	const { checkedPins } = await import(pathToFileURL(join(sharedSkillsScripts, "frontend-pins.mjs")).href);
-	const pins = strict ? checkedPins(repoRoot, openDesignCommit) : undefined;
+	const pins = strict ? checkedPins(repoRoot, openDesignCommit, openDesignDigest) : undefined;
 	initSubmodules({ strict });
 	if (strict) {
 		for (const path of upstreamPaths) {

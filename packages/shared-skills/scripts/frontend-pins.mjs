@@ -19,21 +19,27 @@ export function stagedPins(root) {
 	}));
 }
 
-export function synchronizedNotice(content, pins) {
+export function synchronizedNotice(content, pins, digest) {
 	const sections = content.split(/(?=^## )/m);
 	for (const [name, source] of Object.entries(sources)) {
 		const matches = sections.filter(section => section.split(/\r?\n/).includes(`- Source: https://github.com/${source}`));
 		const pattern = /^- Pinned upstream commit: [0-9a-f]{40}$/gm;
 		if (matches.length !== 1 || matches[0].match(pattern)?.length !== 1) throw new Error(`Missing or ambiguous attribution: ${name}`);
-		sections[sections.indexOf(matches[0])] = matches[0].replace(pattern, `- Pinned upstream commit: ${pins[name]}`);
+		let section = matches[0];
+		if (name === "open-design") {
+			const hashLine = /^- Mapped document SHA-256: [0-9a-f]{64}$/gm;
+			if (!/^[0-9a-f]{64}$/.test(digest) || section.match(hashLine)?.length !== 1) throw new Error("Invalid mapped digest or attribution");
+			section = section.replace(hashLine, `- Mapped document SHA-256: ${digest}`);
+		}
+		sections[sections.indexOf(matches[0])] = section.replace(pattern, `- Pinned upstream commit: ${pins[name]}`);
 	}
 	return sections.join("");
 }
 
-export function checkedPins(root, cacheCommit) {
+export function checkedPins(root, cacheCommit, digest) {
 	const pins = stagedPins(root);
 	const notice = readFileSync(join(root, attributionFile), "utf8");
-	if (pins["open-design"] !== cacheCommit || notice !== synchronizedNotice(notice, pins)) {
+	if (pins["open-design"] !== cacheCommit || notice !== synchronizedNotice(notice, pins, digest)) {
 		throw new Error("Frontend gitlinks, cache pin and attribution must match");
 	}
 	return pins;
