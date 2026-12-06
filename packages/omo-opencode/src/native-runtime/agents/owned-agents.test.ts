@@ -1,8 +1,9 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
-import { installOwnedAgents } from "./owned-agents"
+import { installOwnedAgents, ownedAgentIds } from "./owned-agents"
+import retiredMarkdown from "../../../assets/native-agents/momo-catalog-researcher.md" with { type: "text" }
 
 describe("owned native agent files", () => {
   test("emits real frontmatter and preserves same-name unowned user files", async () => {
@@ -22,6 +23,35 @@ describe("owned native agent files", () => {
       expect(await readFile(userFile, "utf8")).toContain("keep me")
     } finally {
       await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("archives only the exact retired definition, never an edit or symlink, and does not reinstall it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "momo-retired-agent-"))
+    const directory = join(root, "agents")
+    const retired = "momo-catalog-researcher"
+    const path = join(directory, `${retired}.md`)
+    try {
+      await mkdir(directory)
+      await writeFile(path, retiredMarkdown)
+      expect(installOwnedAgents(directory).owned).not.toContain(retired)
+      expect(ownedAgentIds()).not.toContain(retired)
+      expect(await readdir(directory)).not.toContain(`${retired}.md`)
+      const archive = (await readdir(root)).find(name => name.startsWith(".momo-retired-"))!
+      expect(await readFile(join(root, archive, `${retired}.md`), "utf8")).toBe(retiredMarkdown)
+      installOwnedAgents(directory)
+      expect((await readdir(root)).filter(name => name.startsWith(".momo-retired-"))).toEqual([archive])
+      const edit = `${retiredMarkdown}\nLocal customization.`
+      await writeFile(path, edit)
+      installOwnedAgents(directory)
+      expect(await readFile(path, "utf8")).toBe(edit)
+      await rm(path)
+      const target = join(root, archive, `${retired}.md`)
+      await symlink(target, path)
+      installOwnedAgents(directory)
+      expect(await readlink(path)).toBe(target)
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { getOpenCodeConfigDir } from "../../shared/opencode-config-dir"
 import orchestrator from "../../../assets/native-agents/momo-orchestrator.md" with { type: "text" }
@@ -18,8 +18,49 @@ const definitions = new Map([
   ["momo-orchestrator", orchestrator], ["momo-planner", planner], ["momo-executor", executor],
   ["momo-reviewer", reviewer], ["momo-worker", worker], ["momo-explore", explore],
   ["momo-librarian", librarian], ["momo-research", research],
-  ["momo-catalog-researcher", catalogResearcher], ["momo-advisor", advisor],
+  ["momo-advisor", advisor],
 ])
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT"
+}
+
+const retiredBytes = Buffer.from(catalogResearcher)
+function isRetiredFile(path: string): boolean {
+  const stat = lstatSync(path)
+  return stat.isFile() && stat.size === retiredBytes.length && readFileSync(path).equals(retiredBytes)
+}
+
+function retireCatalogResearcher(directory: string): void {
+  const name = "momo-catalog-researcher.md"
+  const file = join(directory, name)
+  try {
+    if (!isRetiredFile(file)) return
+  } catch (error) {
+    if (isMissing(error)) return
+    throw error
+  }
+  // OpenCode loads user Markdown outside the agent transform. Archive only the
+  // unchanged generated file, outside the agents directory. Never delete a
+  // replacement that may have raced with the original ownership check.
+  const archive = mkdtempSync(join(dirname(directory), ".momo-retired-"))
+  const moved = join(archive, name)
+  try {
+    renameSync(file, moved)
+  } catch (error) {
+    rmdirSync(archive)
+    if (isMissing(error)) return
+    throw error
+  }
+  if (isRetiredFile(moved)) return
+  try {
+    linkSync(moved, file) // Restore without overwriting a newer replacement.
+    unlinkSync(moved)
+    rmdirSync(archive)
+  } catch (error) {
+    console.warn("momo preserved an agent changed during retirement in", archive, error)
+  }
+}
 
 export type OwnedAgentInstall = { directory: string; installed: string[]; updated: string[]; conflicts: string[]; owned: string[] }
 
@@ -34,6 +75,7 @@ function agentDirectory(): string {
 
 export function installOwnedAgents(directory = agentDirectory()): OwnedAgentInstall {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
+  retireCatalogResearcher(directory)
   const result: OwnedAgentInstall = { directory, installed: [], updated: [], conflicts: [], owned: [] }
   for (const [id, content] of definitions) {
     const filePath = join(directory, `${id}.md`)
