@@ -1,6 +1,6 @@
 // MODIFIED: distinguish published rates from account billing at presentation boundaries.
 import { priceRegistryFile, priceRegistryFreshMs, priceRegistryMaxAgeMs } from "./reference-prices"
-import { sharedSnapshotURL } from "./shared-snapshot"
+import { sharedSnapshotURL } from "./shared-snapshot-source"
 
 type ListedRates = {
   inputPricePerMillion?: number

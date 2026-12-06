@@ -38,6 +38,20 @@ function model(providerID: string, id: string, extras: Record<string, unknown> =
 }
 
 describe("native catalog adapter", () => {
+  it("admits only independently verified anonymous Zen models without shared prices", async () => {
+    const known = "mimo-v2.6-flash-free"
+    const zero = [{ input: 0, output: 0 }]
+    const models = [model("opencode", known, { cost: zero }), model("opencode", "unverified-free", { cost: zero })]
+    const endpoint = { baseURL: "https://opencode.ai/zen/v1" }
+    const providers = [provider("opencode", { integrationID: "anonymous", settings: endpoint })]
+    const adapter = createNativeCatalogAdapter({
+      context: contextFixture({ providers, models }), readSharedCatalog: async () => undefined, readHealth: () => ({}),
+      readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
+    })
+    expect((await adapter.refresh()).models).toMatchObject([{ id: known, anonymousAccess: true, inputPricePerMillion: 0, outputPricePerMillion: 0 }])
+    providers[0]!.settings = { ...endpoint, baseUrl: "https://custom.example.test" }
+    expect((await adapter.refresh()).models).toEqual([])
+  })
   it("retains provider prices including known zero, and never treats a public rate as OAuth billing", async () => {
     const providers = [provider("openai", { package: "@ai-sdk/openai", settings: { baseURL: "https://api.openai.com/v1" } })]
     const models = [

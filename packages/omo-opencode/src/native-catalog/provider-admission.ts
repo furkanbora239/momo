@@ -1,4 +1,4 @@
-import type { ProviderInfo } from "@opencode/client"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import type { ProviderHealthEntry, ProviderHealthSnapshot } from "../shared/provider-health"
 import type { ProviderToggles } from "../shared/provider-toggles"
@@ -31,6 +31,7 @@ export async function connectedNativeProviders(input: {
   health: () => ProviderHealthSnapshot
   now: () => number
   publicModels?: readonly NativeModelRef[]
+  allowPublicModel?: (provider: ProviderInfo, ref: NativeModelRef, model: ModelInfo | undefined) => boolean
 }): Promise<{ providers: ProviderInfo[]; publicOnlyProviders: string[]; unavailable: Record<string, { reason: string; until?: number; statusCode?: number }> }> {
   const registered = (await input.context.provider.list()).data
   const connectionStates = await Promise.all(registered.map(async (provider) => ({
@@ -49,8 +50,11 @@ export async function connectedNativeProviders(input: {
   const providers = latest.flatMap((provider) => {
     const previous = observed.get(provider.id)
     const bindingChanged = !previous || previous.provider.integrationID !== provider.integrationID
-    const publicAccess = isOfficialPublicProvider(provider) && input.publicModels?.some(model => model.providerID === provider.id
-      && isOfficialPublicProvider(provider, currentModels.find(current => current.providerID === model.providerID && current.id === model.id)))
+    const publicAccess = isOfficialPublicProvider(provider) && input.publicModels?.some(model => {
+      if (model.providerID !== provider.id) return false
+      const current = currentModels.find(row => row.providerID === model.providerID && row.id === model.id)
+      return input.allowPublicModel ? input.allowPublicModel(provider, model, current) : isOfficialPublicProvider(provider, current)
+    })
     const reason = nativeProviderBlockReason(provider, toggles, health, now) ??
       (bindingChanged ? "provider integration changed during admission" : !previous.connected && !publicAccess ? "no active OpenCode integration connection" : undefined)
     if (reason !== undefined) {

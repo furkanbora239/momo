@@ -21,6 +21,7 @@ export interface NativeCatalogSnapshot {
 }
 
 export interface NativeCatalogModelFacts extends NativeModelFacts {
+  readonly anonymousAccess?: boolean
   readonly published?: import("./published-models").NativePublishedModel
 }
 

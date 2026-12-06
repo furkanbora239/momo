@@ -5,6 +5,9 @@ import type { NativeJevRequest } from "../native-routing"
 import { createProviderHealthStore } from "../shared/provider-health"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import { isModelAllowed } from "../shared/model-pool"
+import { isOfficialPublicProvider, knownNativeAnonymousModel } from "../native-catalog/public-provider"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import type { NativeModelRef } from "../native-routing"
 
 export function createNativeModelAdmission(input: {
   context: NativeCatalogContext
@@ -18,12 +21,17 @@ export function createNativeModelAdmission(input: {
   const health = createProviderHealthStore(() => resolveNativeCatalogHealthDirectory(input.homeDirectory))
 
   function publicModels() {
-    const models = input.catalog.snapshot().models.filter(model => model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0 && model.priceSource !== "unknown")
+    const models = input.catalog.snapshot().models.filter(model => model.anonymousAccess === true)
     return input.managerPublicModelID ? [...models, { providerID: input.managerProviderID, id: input.managerPublicModelID }] : models
   }
 
+  function allowPublicModel(provider: ProviderInfo, ref: NativeModelRef, model: ModelInfo | undefined): boolean {
+    if (ref.providerID === input.managerProviderID && ref.id === input.managerPublicModelID) return isOfficialPublicProvider(provider, model)
+    return !!model && knownNativeAnonymousModel(provider, model)
+  }
+
   async function assertManagerProvider(): Promise<ReadonlySet<string>> {
-    const current = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels() })
+    const current = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels(), allowPublicModel })
     if (!current.providers.some((provider) => provider.id === input.managerProviderID)) {
       input.reject(`Jev provider ${input.managerProviderID} is unavailable: ${current.unavailable[input.managerProviderID]?.reason ?? "not registered"}`)
     }
@@ -49,7 +57,7 @@ export function createNativeModelAdmission(input: {
     if (!session.model) input.reject("Native session has no model assignment")
     const model = { providerID: session.model.providerID, id: session.model.id }
     const current = await input.catalog.catalog.listAvailable()
-    const providers = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels() })
+    const providers = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels(), allowPublicModel })
     if (!current.some((item) => item.available && item.providerID === model.providerID && item.id === model.id)) input.reject("Native session model is no longer available")
     // The root model is the user's /models selection; the pool governs children.
     if (session.parentID !== undefined && (!input.catalog.pool.isAllowed(model)

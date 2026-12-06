@@ -14,7 +14,7 @@ import { hasUsableModelKnowledge, hasVerifiedKnowledgeSource } from "./knowledge
 import { readBundledModelKnowledge } from "./model-cards"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
 import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "./paths"
-import { isOfficialPublicProvider } from "./public-provider"
+import { isOfficialPublicProvider, knownNativeAnonymousModel } from "./public-provider"
 import { connectedNativeProviders, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
 
@@ -47,6 +47,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     const publicModels = models.filter((model) => {
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
       const provider = providers.find((item) => item.id === model.providerID)
+      if (options.readSharedCatalog) return provider !== undefined && knownNativeAnonymousModel(provider, model)
       return provider !== undefined && isOfficialPublicProvider(provider, model) && published?.inputPricePerMillion === 0 && published.outputPricePerMillion === 0
     }).map((model) => ({ providerID: model.providerID, id: model.id }))
     const publicKeys = new Set(publicModels.map((model) => `${model.providerID}/${model.id}`))
@@ -114,7 +115,9 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         : undefined
       const researchedPrice = options.readSharedCatalog ? undefined : knowledgeStore.readPrice(modelRef)
       const publishedPrice = researchedPrice ?? metadataPrice
-      const price = researchedPrice ? { source: "provider" as const, verified: true }
+      const anonymousAccess = options.readSharedCatalog !== undefined && publicKeys.has(`${model.providerID}/${model.id}`)
+      const price = anonymousAccess ? { source: "opencode.model.list" as const, verified: true }
+        : researchedPrice ? { source: "provider" as const, verified: true }
         : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
       const fact = oauth ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
         : nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
@@ -122,7 +125,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const referencePrice = options.readSharedCatalog ? sharedFacts?.referencePrice : registryPrice(priceRegistry, model, state?.provider)
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
-      const enriched = { ...fact, ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
+      const enriched = { ...fact, ...(anonymousAccess ? { anonymousAccess } : {}), ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
         ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
       facts.push(policy ? { ...enriched, available: false } : enriched)
       const key = `${model.providerID}/${model.id}`
@@ -187,14 +190,17 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       toggles: () => options.readToggles?.() ?? controlStores.readProviderToggles(),
       health: () => options.readHealth?.() ?? healthStore.readProviderHealth(),
       now,
-      publicModels: snapshot.models.filter((model) => model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0),
+      publicModels: snapshot.models.filter((model) => options.readSharedCatalog ? model.anonymousAccess === true :
+        model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0),
+      allowPublicModel: options.readSharedCatalog ? (provider, _ref, model) => !!model && knownNativeAnonymousModel(provider, model) : undefined,
     })
     const allowed = new Set(current.providers.map((provider) => provider.id))
     const filterKeys = <T>(records: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(records).filter(([key]) => allowed.has(key.split("/")[0])))
     const visible: NativeCatalogSnapshot = {
       ...snapshot,
       connectedProviders: snapshot.connectedProviders.filter((id) => allowed.has(id)),
-      models: snapshot.models.filter((model) => allowed.has(model.providerID) && (!current.publicOnlyProviders.includes(model.providerID) || model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0)),
+      models: snapshot.models.filter((model) => allowed.has(model.providerID) && (!current.publicOnlyProviders.includes(model.providerID) ||
+        (options.readSharedCatalog ? model.anonymousAccess === true : model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0))),
       sources: filterKeys(snapshot.sources),
       transportModelIDs: filterKeys(snapshot.transportModelIDs),
       unregisteredLiveModels: filterKeys(snapshot.unregisteredLiveModels),
