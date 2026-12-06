@@ -1,63 +1,110 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { attributionFile, checkedPins, stagedPins, synchronizedNotice } from "../packages/shared-skills/scripts/frontend-pins.mjs";
+import { downloadMapped, mappedDigest, openDesignCommit, openDesignDigest, pinFile } from "../packages/shared-skills/scripts/open-design-cache.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = join(here, "..");
-const attributionPath = join(repoRoot, "packages", "shared-skills", "skills", "frontend", "ATTRIBUTION.md");
+const root = fileURLToPath(new URL("../", import.meta.url));
 
-const upstreams = [
-	{ name: "open-design", path: "packages/shared-skills/upstreams/open-design" },
-	{ name: "taste-skill", path: "packages/shared-skills/upstreams/taste-skill" },
-	{ name: "ui-ux-pro-max", path: "packages/shared-skills/upstreams/ui-ux-pro-max" },
-	{ name: "designpowers", path: "packages/shared-skills/upstreams/designpowers" },
-];
-
-function submoduleHead(relPath) {
-	return execFileSync("git", ["-C", join(repoRoot, relPath), "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+function sameVersion(a, b, renamed = false) {
+	return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.size === b.size
+		&& a.mtimeNs === b.mtimeNs && (renamed || a.ctimeNs === b.ctimeNs);
 }
 
-function attributionShas(content) {
-	return [...content.matchAll(/Pinned upstream commit:\s*([0-9a-f]{40})/g)].map((match) => match[1]);
+function readVersion(path) {
+	const stat = lstatSync(path, { bigint: true });
+	if (!stat.isFile()) throw new Error(`Expected a regular file: ${path}`);
+	const bytes = readFileSync(path);
+	if (!sameVersion(stat, lstatSync(path, { bigint: true }))) throw new Error(`File changed during refresh: ${path}`);
+	return { stat, bytes };
 }
 
-function rewritePins(content, headBySection) {
-	let index = 0;
-	return content.replace(/Pinned upstream commit:\s*[0-9a-f]{40}/g, () => {
-		const sha = headBySection[index];
-		index += 1;
-		return `Pinned upstream commit: ${sha}`;
-	});
+function assertVersion(path, expected, renamed = false) {
+	const current = readVersion(path);
+	if (!sameVersion(current.stat, expected.stat, renamed) || !current.bytes.equals(expected.bytes)) {
+		throw new Error(`File changed during refresh: ${path}`);
+	}
 }
 
-function check() {
-	const content = readFileSync(attributionPath, "utf8");
-	const pinned = attributionShas(content);
-	const heads = upstreams.map((upstream) => submoduleHead(upstream.path));
-	const drifted = upstreams.filter((upstream, position) => pinned[position] !== heads[position]);
-	if (drifted.length > 0) {
-		for (const upstream of drifted) {
-			process.stderr.write(`[update-upstreams] ATTRIBUTION pin drift for ${upstream.name}\n`);
+function stageFile(path, bytes, mode) {
+	writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+	chmodSync(path, Number(mode & 0o777n));
+}
+
+function publish(files, pins) {
+	const assertPins = () => {
+		const current = stagedPins(root);
+		if (Object.keys(pins).some(name => pins[name] !== current[name])) {
+			throw new Error("Staged frontend gitlinks changed during refresh; retry with the intended gitlinks staged");
 		}
-		return 1;
+	};
+	const errors = [];
+	try {
+		for (const file of files) {
+			// Same filesystem as the target; nothing is published until all writes succeed.
+			file.temp = mkdtempSync(join(dirname(file.path), ".frontend-refresh-"));
+			file.backup = join(file.temp, "original");
+			file.next = join(file.temp, "next");
+			stageFile(file.backup, file.original.bytes, file.original.stat.mode);
+			stageFile(file.next, file.bytes, file.original.stat.mode);
+			file.staged = readVersion(file.next);
+		}
+		for (const file of files) assertVersion(file.path, file.original);
+		for (const file of files) {
+			assertPins();
+			// Best effort: this check and rename are not a filesystem CAS.
+			assertVersion(file.path, file.original);
+			renameSync(file.next, file.path);
+			file.published = true;
+		}
+		for (const file of files) assertVersion(file.path, file.staged, true);
+		assertPins();
+	} catch (error) {
+		errors.push(error);
+		// Compensate for ordinary failures, not process crashes. Never knowingly
+		// replace another writer's changes; keep the backup if we cannot restore.
+		for (const file of [...files].reverse()) {
+			if (!file.published) continue;
+			try {
+				assertVersion(file.path, file.staged, true);
+				renameSync(file.backup, file.path);
+			} catch (rollbackError) {
+				file.keepBackup = true;
+				errors.push(new Error(`Rollback failed for ${file.path}; original retained at ${file.backup}`, { cause: rollbackError }));
+			}
+		}
+	} finally {
+		const state = errors.length ? "Refresh did not finish cleanly" : "Pins published";
+		for (const file of files) {
+			if (!file.temp || file.keepBackup) continue;
+			try {
+				rmSync(file.temp, { recursive: true });
+			} catch (cleanupError) {
+				errors.push(new Error(`${state}; could not clean staging directory ${file.temp}`, { cause: cleanupError }));
+			}
+		}
 	}
-	process.stdout.write("[update-upstreams] all ATTRIBUTION pins match the submodule HEADs\n");
-	return 0;
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new AggregateError(errors, errors.map(error => error.message).join("; "));
 }
 
-function update() {
-	for (const upstream of upstreams) {
-		execFileSync("git", ["submodule", "update", "--remote", upstream.path], { cwd: repoRoot, stdio: "inherit" });
-	}
-	const heads = upstreams.map((upstream) => submoduleHead(upstream.path));
-	const content = readFileSync(attributionPath, "utf8");
-	writeFileSync(attributionPath, rewritePins(content, heads), "utf8");
-	process.stdout.write(`[update-upstreams] refreshed ${upstreams.length} pins; review + commit the submodule + ATTRIBUTION changes\n`);
-	return 0;
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const exitCode = process.argv.includes("--check") ? check() : update();
-	process.exit(exitCode);
-}
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === "--check") {
+	checkedPins(root, openDesignCommit, openDesignDigest);
+	console.log("Verified staged gitlinks, notice and cache configuration (offline)");
+} else if (args.length === 1 && args[0] === "--refresh") {
+	const pins = stagedPins(root);
+	const commit = pins["open-design"];
+	const pinPath = fileURLToPath(pinFile);
+	const noticePath = join(root, attributionFile);
+	const originalPin = readVersion(pinPath);
+	const originalNotice = readVersion(noticePath);
+	// Never trust the old digest or cached bodies when deriving a new pin.
+	const digest = mappedDigest(await downloadMapped(commit));
+	const notice = synchronizedNotice(originalNotice.bytes.toString("utf8"), pins, digest);
+	publish([
+		{ path: pinPath, original: originalPin, bytes: JSON.stringify({ commit, digest }, null, 2) + "\n" },
+		{ path: noticePath, original: originalNotice, bytes: notice },
+	], pins);
+	console.log("Refreshed cache pin, mapped digest and notice; review and stage together with gitlinks");
+} else throw new Error("Stage desired upstream gitlinks first. Specify --check (offline) or --refresh (download mapped documents at staged commit)");

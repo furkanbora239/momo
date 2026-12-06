@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { includedDesignpowersSkills } from "./scripts/designpowers-refs-manifest.mjs";
 import { materializeFrontendRefs, normalizeSkillFrontmatter } from "./scripts/materialize-frontend-refs.mjs";
 import { designOriginals, frontendSkillRoot, thirdPartyRelativePaths, upstreamsRoot } from "./scripts/frontend-refs-manifest.mjs";
+import { openDesignCommit } from "./scripts/open-design-cache.mjs";
 
 const repoRoot = join(import.meta.dir, "..", "..");
 const frontendSkillRel = "packages/shared-skills/skills/frontend";
@@ -25,7 +26,8 @@ function trackedFrontendReferenceFiles(): string[] {
 }
 
 function submoduleHead(name: string): string {
-	return git(["-C", join(upstreamsRoot, name), "rev-parse", "HEAD"]);
+	const entry = git(["ls-files", "--stage", `packages/shared-skills/upstreams/${name}`]);
+	return entry.match(/^160000 ([0-9a-f]{40}) 0\t/)?.[1] ?? "";
 }
 
 describe("DMCA provenance gate", () => {
@@ -73,7 +75,7 @@ describe("DMCA provenance gate", () => {
 		expect(mismatches).toEqual([]);
 	});
 
-	test("each ATTRIBUTION pin equals the live submodule HEAD", () => {
+	test("each ATTRIBUTION pin equals the staged Git link without cloning submodules", () => {
 		// given the ATTRIBUTION pins (optionally overridden by a fixture)
 		const attributionPath = process.env.ATTRIBUTION_OVERRIDE ?? join(repoRoot, attributionRel);
 		const attribution = readFileSync(attributionPath, "utf8");
@@ -83,6 +85,7 @@ describe("DMCA provenance gate", () => {
 		for (const head of heads) {
 			expect(pins).toContain(head);
 		}
+		expect(heads[0]).toBe(openDesignCommit);
 	});
 
 	test("no submodule gitlink lives under any shipped skills/ directory", () => {

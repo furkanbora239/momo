@@ -31,8 +31,9 @@ describe("agent dev-environment scripts", () => {
       expect(body).toContain(".env") // credential sourcing
       expect(body).toContain("--ignore-scripts")
       expect(body).toContain("1.3.12")
-      expect(body).toContain("submodule update --init") // provenance submodules
-      expect(body).toContain("materialize-frontend-refs") // frontend ref materialize
+      expect(body).not.toContain("git submodule update")
+      expect(body).toContain("bun run build:fast")
+      expect(body).toContain("OMO_AGENT_FULL_BUILD")
     })
   })
 

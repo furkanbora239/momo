@@ -40,23 +40,24 @@ function createSetupFixture(): { readonly repo: string; readonly fakeBin: string
   copyFileSync(join(AGENT_DIR, "setup.sh"), join(agentDir, "setup.sh"))
   writeFileSync(join(repo, "dist", "index.js"), "built\n")
   chmodSync(join(agentDir, "setup.sh"), 0o755)
-  writeExecutable(join(fakeBin, "bun"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf '1.3.12\\n'; exit 0; }\n[ \"$1\" = \"install\" ] && { printf 'fake bun install\\n'; exit 0; }\nprintf 'unexpected bun command: %s\\n' \"$*\" >&2\nexit 64\n")
-  writeExecutable(join(fakeBin, "node"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf 'v24.0.0\\n'; exit 0; }\nprintf 'fake materialize failure\\n' >&2\nexit 42\n")
-  writeExecutable(join(fakeBin, "git"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf 'git version 2.50.0\\n'; exit 0; }\n[ \"$1\" = \"submodule\" ] && { printf 'fake submodule failure\\n' >&2; exit 43; }\nprintf 'unexpected git command: %s\\n' \"$*\" >&2\nexit 64\n")
+  writeExecutable(join(fakeBin, "bun"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf '1.3.12\\n'; exit 0; }\n[ \"$1\" = \"install\" ] && exit 0\n[ \"$1\" = \"run\" ] && { printf 'fake build command: %s\\n' \"$2\"; exit 0; }\nexit 64\n")
+  writeExecutable(join(fakeBin, "node"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf 'v24.0.0\\n'; exit 0; }\nprintf 'unexpected node command\\n' >&2\nexit 42\n")
+  writeExecutable(join(fakeBin, "git"), "#!/usr/bin/env bash\n[ \"$1\" = \"--version\" ] && { printf 'git version 2.50.0\\n'; exit 0; }\nprintf 'unexpected git command\\n' >&2\nexit 43\n")
   return { repo, fakeBin }
 }
 
-posixBashTest("#given submodule and materialize failures #when setup runs #then it warns and continues", () => {
+posixBashTest("default setup builds the server without calling Git or materialization", () => {
   // given
   const fixture = createSetupFixture()
 
   try {
-    // when
+    rmSync(join(fixture.repo, "dist", "index.js"))
     const result = Bun.spawnSync({
       cmd: ["bash", "script/agent/setup.sh"],
       cwd: fixture.repo,
       env: {
         ...process.env,
+        OMO_AGENT_FULL_BUILD: "0",
         PATH: `${toBashPath(fixture.fakeBin)}:${process.env.PATH ?? ""}`,
       },
       stdout: "pipe",
@@ -66,9 +67,8 @@ posixBashTest("#given submodule and materialize failures #when setup runs #then 
 
     // then
     expect(result.exitCode).toBe(0)
-    expect(stdout).toContain("WARN: submodule init skipped")
-    expect(stdout).toContain("WARN: frontend refs not materialized")
-    expect(stdout).toContain("dist/index.js present - skipping build")
+    expect(stdout).toContain("fake build command: build:fast")
+    expect(result.stderr.toString()).toBe("")
   } finally {
     rmSync(fixture.repo, { recursive: true, force: true })
   }

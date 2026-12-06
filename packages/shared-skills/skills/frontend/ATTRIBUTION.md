@@ -8,9 +8,9 @@ the applicable component"). Each upstream's license and required notices are rep
 below. Modifications to the original files are noted where applicable.
 
 These third-party references are NOT committed to this repository. Each upstream is
-tracked as a pinned git submodule under `packages/shared-skills/upstreams/<name>`, and the
-build materializes the referenced files path-mapped into this skill's `references/` tree,
-when packaging the published artifact. The file bodies are copied verbatim, except
+tracked by a pinned gitlink under `packages/shared-skills/upstreams/<name>`. Packaging
+materializes only the referenced files into this skill's `references/` tree.
+The file bodies are copied verbatim, except
 materialized `SKILL.md` frontmatter may normalize an unquoted single-line `description:`
 scalar into a JSON-quoted YAML string so Codex/OpenCode frontmatter parsing remains
 deterministic; the description text itself is unchanged. The `Pinned upstream commit` line
@@ -24,12 +24,14 @@ The brand design-system reference files under `frontend/references/design/<brand
 (Apple, Stripe, Linear, Nike, BMW, Airbnb, Bugatti, Tesla, and the other named brands)
 are path-mapped verbatim copies of the `design-systems/<brand>/DESIGN.md` files from the
 Open Design project. They are not committed here; the build materializes them from the
-pinned submodule under `packages/shared-skills/upstreams/open-design` into
+pinned commit through a digest-verified document cache, not by cloning the full
+submodule, into
 `frontend/references/design/<brand>.md` (dots in `<brand>` map to dashes for the upstream
 directory name, e.g. `linear.app` -> `linear-app`).
 
 - Source: https://github.com/nexu-io/open-design
 - Pinned upstream commit: 6afe7eae156bfa29251a51fd0636649c257f7444
+- Mapped document SHA-256: 4204efaaf0456ae213d8dd970adc937ab8b5e6e9a88ef24e56980f1ab6435f8c
 - Copyright 2026 Open Design contributors
 - Licensed under the Apache License, Version 2.0 (the "License"); you may not use these
   files except in compliance with the License. You may obtain a copy of the License at:

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join, relative } from "node:path"
 import { BUILTIN_AGENTS, DEFAULT_CATEGORIES } from "@oh-my-opencode/senpi-task"
+import { thirdPartyRelativePaths } from "../../shared-skills/scripts/frontend-refs-manifest.mjs"
 import { BUILTIN_SKILL_NAMES } from "./components/telemetry/product-identity"
 
 const repoRoot = join(import.meta.dir, "..", "..", "..")
@@ -98,6 +99,13 @@ function extractFrontmatterField(frontmatter: string, field: string): string | u
 }
 
 describe("OMO Senpi scoped skill sync", () => {
+  test("synced frontend includes each pinned reference without adapter rewrites", () => {
+    for (const target of thirdPartyRelativePaths()) {
+      const source = readFileSync(join(repoRoot, "packages/shared-skills/skills/frontend", target))
+      expect(readFileSync(join(skillsRoot, "frontend", target)).equals(source), target).toBe(true)
+    }
+  })
+
   test("#given the telemetry builtin skill allowlist #when compared with packaged skills #then it stays exact and frozen", () => {
     const telemetrySkillNames: readonly string[] = BUILTIN_SKILL_NAMES
     expect(Object.isFrozen(BUILTIN_SKILL_NAMES)).toBe(true)

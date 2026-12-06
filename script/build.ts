@@ -32,8 +32,7 @@ function killTree(child: ReturnType<typeof spawn>): void {
 // reads another's output. The three real edges: index -> node-require-shim (patches
 // dist/index.js), materialize -> skills-assets and materialize -> codex-plugin (both read
 // the materialized packages/shared-skills/skills). materialize is hoisted to run exactly
-// once up front; OMO_SKIP_MATERIALIZE=1 makes the downstream copies inside codex-plugin and
-// shared-skills-assets no-ops, avoiding a git submodule index.lock and torn writes.
+// once up front; the dependent asset step only copies the verified tree.
 //
 // Node deps encode the remaining read/write edges:
 // - shared-skills-assets `cp -R ... dist/skills` needs dist/ to exist, which the index
@@ -60,7 +59,7 @@ const nodes: BuildNode[] = [
 	{ id: "lsp-daemon", command: "bun", args: ["run", "build:lsp-daemon"], deps: [] },
 	{ id: "index", command: "bun", args: ["build", "packages/omo-opencode/src/index.ts", "--outdir", "dist", "--target", "bun", "--format", "esm", "--external", "zod", "--external", "cross-spawn"], deps: [] },
 	{ id: "tui", command: "bun", args: ["build", "packages/omo-opencode/src/v2/tui/index.ts", "--outfile", "dist/tui.js", "--target", "bun", "--format", "esm", ...OPENTUI_EXTERNALS.flatMap((name) => ["--external", name])], deps: [] },
-	{ id: "shared-skills-assets", command: "bun", args: ["run", "build:shared-skills-assets"], deps: ["index"] },
+	{ id: "shared-skills-assets", command: "bun", args: ["run", "copy:shared-skills-assets"], deps: ["index"] },
 	{ id: "node-require-shim", command: "bun", args: ["run", "build:node-require-shim"], deps: ["index"] },
 	{ id: "declarations", command: "tsc", args: ["--emitDeclarationOnly"], deps: [] },
 	{ id: "cli", command: "bun", args: ["build", "packages/omo-opencode/src/cli/index.ts", "--outdir", "dist/cli", "--target", "bun", "--format", "esm"], deps: [] },
@@ -71,8 +70,7 @@ const nodes: BuildNode[] = [
 
 async function run() {
 	await materializeOnce();
-	const childEnv = { ...process.env, OMO_SKIP_MATERIALIZE: "1" };
-	await runGraph(nodes, childEnv);
+	await runGraph(nodes, process.env);
 	process.stdout.write("build: all steps completed\n");
 }
 
