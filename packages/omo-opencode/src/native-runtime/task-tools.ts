@@ -128,6 +128,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   const sessionRuntime = createNativeSessionRuntime({
     client,
     repository,
+    hasDispatchForSession: routerStore.hasDispatchForSession,
     beforeModelRequest: admission.beforeModelRequest,
     beforeTaskTransport: (...args) => { requireHealthyRecovery(); return admitTransport(...args) },
     resolveOwnedRole: (session) => session.agent !== undefined && activeOwnedIDs.has(session.agent) ? roleByAgentID.get(session.agent) : undefined,

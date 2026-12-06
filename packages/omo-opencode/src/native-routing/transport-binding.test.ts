@@ -341,6 +341,7 @@ test.each(["context", "capability", "ledger", "post-receipt context", "post-rece
       } } as unknown as NativeV2Client
       const runtime = createNativeSessionRuntime({
         client, repository,
+        hasDispatchForSession: async () => false,
         resolveOwnedRole: session => session.agent === "momo-orchestrator" ? "orchestrator" : session.agent === "momo-worker" ? "worker" : undefined,
         resolveOwnedAgentID: role => `momo-${role}`,
         isRegisteredOwnedAgent: async id => id === "momo-orchestrator" || id === "momo-worker",

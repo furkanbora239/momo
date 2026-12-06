@@ -27,6 +27,7 @@ export type NativeSessionRuntime = NativeTaskRuntime & {
 export function createNativeSessionRuntime(input: {
   client?: NativeV2Client
   repository: NativeTaskRepository
+  hasDispatchForSession: (sessionID: string) => Promise<boolean>
   resolveOwnedRole: (session: SessionInfo) => NativeTaskRole | undefined
   resolveOwnedAgentID: (role: NativeTaskRole) => string | undefined
   isRegisteredOwnedAgent?: (id: string) => Promise<boolean>
@@ -442,13 +443,16 @@ export function createNativeSessionRuntime(input: {
 
   async function guardManagedGeneration(event: Parameters<NativeSessionRuntime["guardManagedGeneration"]>[0], readSession: () => Promise<SessionInfo>): Promise<void> {
     // Native OpenCode can restart an already-accepted request without a momo
-    // prompt or wake POST. Scope this last gate to durable/marked children.
+    // prompt or wake POST. The dispatch ledger is independent of the task store.
     try {
       const session = await readSession()
       if (session.id !== event.sessionID) throw new Error("Host session lookup returned another session")
       if (session.parentID === undefined && session.metadata?.momoNativeTask === undefined) return
       const task = await lookupTaskBySession(input.repository, event.sessionID)
-      if (!task && session.metadata?.momoNativeTask === undefined) return
+      if (!task && session.metadata?.momoNativeTask === undefined) {
+        if (!await input.hasDispatchForSession(session.id)) return
+        throw new Error("Native child ownership is ambiguous: recorded momo dispatch has no matching task assignment; restore the task store before continuing")
+      }
       if (!task || !activeHostAssignment(task, session, event)) throw new Error("Native managed generation has no matching active assignment")
       const identity = admissionIdentity(task)
       const sessionIdentity = hostSessionIdentity(session)

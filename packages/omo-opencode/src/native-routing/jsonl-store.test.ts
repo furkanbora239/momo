@@ -44,6 +44,24 @@ describe("content-addressed native ledger", () => {
     expect((await store.exportLines()).map((line) => JSON.parse(line))).toEqual([first, { ...first, reason: "new revision" }])
   })
 
+  test("recognizes historical dispatches by exact session ID after the latest decision reopens", async () => {
+    const path = await ledgerPath()
+    const store = createJsonlNativeRouterStore(path, { onMalformedRecord: () => undefined })
+    const reopened = record()
+    const { role, model } = reopened.request.candidates[0]!
+    const selected = { ...reopened, status: "selected" as const, selected: { role, model, by: "caller" as const, taskId: "task", sessionId: "managed" } }
+    expect(await store.hasDispatchForSession("managed")).toBe(false)
+    await store.append(selected)
+    expect(await store.hasDispatchForSession("managed")).toBe(true)
+    await store.append(reopened)
+    const cold = createJsonlNativeRouterStore(path, { onMalformedRecord: () => undefined })
+    expect(await cold.load()).toEqual([reopened])
+    expect(await cold.hasDispatchForSession("managed")).toBe(true)
+    expect(await cold.hasDispatchForSession("unmanaged")).toBe(false)
+    await writeFile(path, (await readFile(path, "utf8")) + "{broken\n")
+    await expect(cold.hasDispatchForSession("unmanaged")).rejects.toThrow("corrupt active ledger")
+  })
+
   test("caller mutations and failed append cannot alter cached persisted records", async () => {
     const path = await ledgerPath()
     const store = createJsonlNativeRouterStore(path)

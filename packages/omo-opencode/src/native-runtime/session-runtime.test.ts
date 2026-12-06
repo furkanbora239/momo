@@ -20,6 +20,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
   let activeSessions: Record<string, { type: "running" }> = {}
   let contextMessages: SessionMessageInfo[] = []
   let messageError: Error | undefined
+  const dispatchedSessions = new Set<string>()
   const task: NativeTask = {
     id: "ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1",
     rootTaskID: "ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1",
@@ -119,9 +120,11 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, o
     sessions,
     forms,
     repository,
+    dispatchedSessions,
     runtime: createNativeSessionRuntime({
       client,
       repository,
+      hasDispatchForSession: async id => dispatchedSessions.has(id),
       resolveOwnedRole: (session) => session.agent === "orchestrator" ? "orchestrator" : session.agent === "worker" || session.agent === "momo-worker" ? "worker" : undefined,
       resolveOwnedAgentID: (role) => role === "worker" ? "momo-worker" : "momo-orchestrator",
       verifySessionOwner: async () => undefined,
@@ -322,6 +325,19 @@ describe("native V2 session runtime", () => {
     await expect(h.runtime.guardManagedGeneration(event, async () => root)).rejects.toThrow("another session")
     h.repository.list = async () => []
     await expect(h.runtime.guardManagedGeneration(event, async () => { throw Error("missing host session") })).rejects.toThrow("missing host session")
+  })
+
+  it("blocks an unmarked child with a dispatch receipt but no task, without blocking an untracked sibling or root", async () => {
+    const h = harness()
+    h.repository.list = async () => []
+    const child = { ...h.sessions.get("ses_child")!, metadata: undefined, model: h.task.model }
+    h.dispatchedSessions.add(child.id)
+    const guard = (session: SessionInfo) => h.runtime.guardManagedGeneration({
+      sessionID: session.id, agent: session.agent!, model: session.model!,
+    }, async () => session)
+    await expect(guard(child)).rejects.toThrow("Native child ownership is ambiguous")
+    await guard({ ...child, id: "ses_unmanaged" })
+    await guard(h.sessions.get("ses_root")!)
   })
 
   it.each(["task", "session", "host"])("rejects %s drift across asynchronous host admission", async kind => {
