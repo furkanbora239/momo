@@ -35,6 +35,13 @@ continuity in the same chat.
 - `src/native-routing/` and `src/native-catalog/` own Jev manager decisions,
   eligible candidates, caller selection, cached job classes, model cards, research,
   rate evidence and versioned ledgers. Jev is replaceable routing, not an agent.
+  Its active selection path chooses an eligible owner (topology and role), then
+  a model from the filtered pool. It compares at most 60 offers and 16 KiB of
+  serialized request data per question. If it splits the menu, it compares
+  the winners recursively; a missing batch verdict never authorizes dispatch.
+  The finalist gets a task-adequacy check and, when the current native catalog
+  exposes an explicit effort-only variant, a native effort selection. The
+  exact selected variant is stored and rechecked with the model transport.
   Uncertain or failed routing returns eligible choices; selection revalidates the
   ticket without silently substituting a model or replaying Jev.
 - Provider and hard-allow pool controls constrain every candidate. The project
