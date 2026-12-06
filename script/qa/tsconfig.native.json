@@ -22,6 +22,7 @@
     "./momo-native-shared-catalog.ts",
     "./momo-native-shared-catalog-fixture.ts",
     "./momo-native-shared-snapshot.ts",
+    "./momo-native-shared-snapshot-contract.ts",
     "./momo-native-tool-contract.ts",
     "./momo-native-worker-continuity.ts",
     "./momo-native-tool-contract-fixture.ts",

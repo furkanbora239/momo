@@ -17,21 +17,35 @@ assert(binary && isAbsolute(binary), "Set MOMO_NATIVE_OPENCODE_BIN to the real b
 const evidence = process.env.MOMO_NATIVE_EVIDENCE_DIR ?? join(process.cwd(), ".omo/evidence/20261206-shared-snapshot")
 await mkdir(evidence, { recursive: true })
 const qa = await harness(binary, evidence, { allowConcurrentMessageWrites: true })
-const mode = process.argv.includes("--public") ? "published" : "fixture"
+const producerOutput = process.env.MOMO_QA_PRODUCER_OUTPUT
+const mode = process.argv.includes("--public") ? "published" : producerOutput ? "prerelease" : "fixture"
 const asOf = new Date().toISOString()
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex")
 const fromRelease = process.env.MOMO_QA_SHARED_MODEL ?? "qa-exact-v1"
+const fromProvider = process.env.MOMO_QA_SHARED_PROVIDER ?? "openai"
+assert(["openai", "anthropic"].includes(fromProvider))
 const bootstrapModel = fromRelease === "gpt-6-luna" ? "gpt-6.2-sol" : "gpt-6-luna"
 const makeFixture = () => {
-  const sourceIDs = ["models.dev", "livebench", "arena"]
-  const releaseID = `openai/${fromRelease}`
+  const releaseID = `${fromProvider}/${fromRelease}`
+  const revision = "b".repeat(40), digest = "1".repeat(64)
+  const source = { url: "https://example.test/source", license: "Synthetic fixture", licenseURL: "https://example.test/license", attribution: "Synthetic fixture", collectedAt: asOf, sha256: digest }
+  const config = "effort:max"
+  const run = { releaseID, benchmark: "coding", harness: null, resultDate: null, configuration: config, label: "QA model v1" }
   const snapshot = JSON.stringify({
-    schemaVersion: 1, asOf,
-    sources: sourceIDs.map(id => ({ id, url: `https://example.test/${id}`, attribution: id, license: "Synthetic fixture", sha256: "1".repeat(64), asOf })),
+    schemaVersion: 1, asOf, producerRevision: revision, aliasTableSHA256: digest,
+    sources: [
+      { ...source, id: "models.dev", revision },
+      { ...source, id: "livebench", revision: digest, cohort: "20261106", configurationCitation: source.url, configurationSHA256: digest },
+      { ...source, id: "arena", revision, track: "text", split: "latest", styleControlled: false },
+    ],
     releases: [{ releaseID }],
-    offers: [{ providerID: "openai", modelID: fromRelease, releaseID, inputUSDPerMillion: 1.25, outputUSDPerMillion: 4.5, sourceID: "models.dev" }],
-    runs: sourceIDs.slice(1).map((sourceID, index) => ({ sourceID, releaseID, benchmark: sourceID, version: "fixture-1", harness: `harness-${index}`, metric: "score", score: 10 + index, asOf, label: "QA model v1" })),
-    aliases: sourceIDs.slice(1).map(sourceID => ({ sourceID, label: "QA model v1", releaseID })), registry: [],
+    offers: [{ providerID: fromProvider, modelID: fromRelease, releaseID, inputUSDPerMillion: 1.25, outputUSDPerMillion: 4.5, sourceID: "models.dev" }],
+    runs: [
+      { ...run, sourceID: "livebench", score: 70, version: "v2/20261106", metric: "mean-task-score-0-100", publicationDate: null },
+      { ...run, sourceID: "arena", score: 1500, version: revision, metric: "Bradley-Terry rating", publicationDate: asOf.slice(0, 10) },
+    ],
+    aliases: ["livebench", "arena"].map(sourceID => ({ sourceID, label: run.label, releaseID, configuration: config,
+      sourceRevision: sourceID === "livebench" ? digest : revision, sourceSHA256: digest, citation: source.url })), registry: [],
   })
   const hash = sha256(snapshot)
   return { manifest: JSON.stringify({ schemaVersion: 1, asOf, sha256: hash, bytes: Buffer.byteLength(snapshot), path: `snapshots/${hash}.json` }), snapshot }
@@ -63,7 +77,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
       const body = await request.json() as JevRequest
       requests.push(body)
       assert.deepEqual(Object.keys(body.questions), ["candidate"], "No catalog teacher or job-class grading calls")
-      const choice = `worker|openai/${fromRelease}`
+      const choice = `worker|${fromProvider}/${fromRelease}`
       assert(Object.hasOwn(body.questions.candidate!.criteria, choice))
       return Response.json({ answers: { candidate: { type: "choice", choice, confidence: 0.1, probabilities: { [choice]: 1 } } }, usage: { input_tokens: 12, output_tokens: 6 } })
     }
@@ -86,7 +100,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
   }
 } })
 
-type ModelFacts = { providerID: string; id: string; inputPricePerMillion?: number; referencePrice?: { inputPerMillion: number }; sharedCatalog?: { revision: string; benchmarkRuns: "unknown" } }
+type ModelFacts = { providerID: string; id: string; inputPricePerMillion?: number; referencePrice?: { inputPerMillion: number }; sharedCatalog?: { revision: string; benchmarkRuns: unknown } }
 type Catalog = { models: ModelFacts[]; sharedCatalog?: { revision: string; checkedAt: number; stale: boolean } }
 const recorded: { stage: Mode; snapshot?: Catalog["sharedCatalog"]; exact?: ModelFacts }[] = []
 try {
@@ -99,13 +113,23 @@ try {
     const bodies = await Promise.all(caches.map(async path => Buffer.from(JSON.parse(await readFile(path, "utf8")).payload, "base64")))
     assert.equal(bodies[0]!.compare(bodies[1]!), 0)
     assert.equal(sha256(bodies[0]!), a.manifest.sha256)
-    const offer = a.snapshot.offers.get(`openai/${fromRelease}`)
+    const offer = a.snapshot.offers.get(`${fromProvider}/${fromRelease}`)
     assert(offer && (offer.inputUSDPerMillion !== null || offer.outputUSDPerMillion !== null),
-      "Set MOMO_QA_SHARED_MODEL to an exact openai transport with a released reference price")
+      "Set MOMO_QA_SHARED_PROVIDER and MOMO_QA_SHARED_MODEL to an exact transport with a released reference price")
     receipt.publicBenchmarkFamilies = [...new Set([...a.snapshot.runs.values()].flat().map(run => run.sourceID))].sort()
     pair = { manifest: JSON.stringify(a.manifest), snapshot: bodies[0]!.toString("utf8") }
     receipt.publicSHA256 = a.manifest.sha256
     receipt.independentPublicReaders = 2
+  } else if (producerOutput) {
+    const manifest = await readFile(join(producerOutput, "manifest.json"), "utf8")
+    const metadata = JSON.parse(manifest) as { path: string; sha256: string }
+    assert(/^[a-f0-9]{64}$/.test(metadata.sha256) && metadata.path === `snapshots/${metadata.sha256}.json`)
+    const snapshot = await readFile(join(producerOutput, metadata.path), "utf8")
+    assert.equal(sha256(snapshot), metadata.sha256)
+    const decoded = parseSharedCatalogSnapshot(JSON.parse(snapshot))
+    receipt.prereleaseProducer = decoded.producerRevision
+    receipt.prereleaseSHA256 = metadata.sha256
+    pair = { manifest, snapshot }
   }
   path = JSON.parse(pair.manifest).path
   const loopback = `http://127.0.0.1:${server.port}`
@@ -115,7 +139,7 @@ try {
     await writeFile(join(qa.plugin, "package.json"), JSON.stringify({ name: "native-shared-snapshot-qa", type: "module", exports: { ".": "./index.js" } }))
     await writeFile(join(qa.plugin, "index.js"), `import momo from ${JSON.stringify(source)};
 export default{id:'oh-my-openagent',async setup(ctx){
-const allowed=${JSON.stringify(loopback)}, prefix=${JSON.stringify(prefix)}, exact=${JSON.stringify(fromRelease)}, bootstrap=${JSON.stringify(bootstrapModel)};
+const allowed=${JSON.stringify(loopback)}, prefix=${JSON.stringify(prefix)}, exact=${JSON.stringify(fromRelease)}, bootstrap=${JSON.stringify(bootstrapModel)}, provider=${JSON.stringify(fromProvider)};
 const get=globalThis.fetch;
 globalThis.fetch=Object.assign((input,init)=>{const url=typeof input==='string'?input:input instanceof URL?input.href:input.url;
 if(url.startsWith(prefix))return ${mode === "published" ? "get(input,init)" : "get(allowed+'/catalog/'+url.slice(prefix.length),init)"};
@@ -131,7 +155,12 @@ await ctx.provider.transform(editor=>{
 for(const row of editor.list())editor.remove(row.provider.id);
 add(editor,'qa-root','aisdk:@ai-sdk/openai-compatible',allowed+'/model/v1',[['root',1],['not-on-live-endpoint']]);
 add(editor,'qa-manager','aisdk:@ai-sdk/openai-compatible',allowed+'/manager/v1',[]);
-add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],[bootstrap],['outside-pool']]);
+const rows=[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],['outside-pool']];
+if(provider==='openai')add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[...rows,[bootstrap]]);
+else{
+add(editor,'anthropic','aisdk:@ai-sdk/anthropic','https://api.anthropic.com/v1',rows);
+add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[[bootstrap]]);
+}
 });
 await ctx.provider.reload();return momo.setup(ctx);}};`)
     await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "service.json"), JSON.stringify({ password: "local-qa" }))
@@ -140,7 +169,8 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
       jev: { provider_id: "qa-manager", base_url: `${loopback}/manager/v1`, model: "manager", max_attempts: 1 },
     } } }))
     await writeFile(join(qa.env.HOME!, ".omo/model-pool.json"), JSON.stringify({ version: 1, allowed:
-      [fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy", bootstrapModel].map(modelID => ({ providerID: "openai", modelID })), updatedAt: asOf }))
+      [...[fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy"].map(modelID => ({ providerID: fromProvider, modelID })),
+        { providerID: "openai", modelID: bootstrapModel }], updatedAt: asOf }))
   }
   const cacheFor = (qa: QAHarness) => join(qa.env.HOME!, ".omo/native/shared-catalog-v1.json")
   const cachePath = cacheFor(qa)
@@ -181,11 +211,19 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     return criteria
   }
   const criteria = await select()
-  const exact = JSON.parse(criteria[`worker|openai/${fromRelease}`]!)
+  const exact = JSON.parse(criteria[`worker|${fromProvider}/${fromRelease}`]!)
   assert.equal(exact.pricesPerMillion.input, 0.5)
   assert.equal(exact.referencePrice.kind, "shared-catalog-reference")
-  assert.equal(exact.sharedCatalog.benchmarkRuns, "unknown", "No benchmark may transfer to a configured offer without scoped attestation")
-  const unknown = JSON.parse(criteria[`worker|openai/${fromRelease.toUpperCase()}`]!)
+  if (mode === "fixture") {
+    assert.deepEqual(exact.sharedCatalog.benchmarkRuns.map((run: { applicability: string; sourceID: string }) =>
+      [run.sourceID, run.applicability]), [["livebench", "unverified-runtime-configuration"], ["arena", "unverified-runtime-configuration"]])
+  } else {
+    if (exact.sharedCatalog.benchmarkRuns !== "unknown") {
+      assert(exact.sharedCatalog.benchmarkRuns.every((run: { applicability: string }) => run.applicability === "unverified-runtime-configuration"))
+      receipt.exactObservationFamilies = [...new Set(exact.sharedCatalog.benchmarkRuns.map((run: { sourceID: string }) => run.sourceID))]
+    }
+  }
+  const unknown = JSON.parse(criteria[`worker|${fromProvider}/${fromRelease.toUpperCase()}`]!)
   assert.equal(unknown.sharedCatalog, "unknown")
   await qa.stop()
   if (mode === "published") {
@@ -204,7 +242,7 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     } finally {
       receipt.secondCleanup = await second.cleanup()
     }
-  } else {
+  } else if (mode === "fixture") {
     async function expired() {
       const disk = JSON.parse(await readFile(cachePath, "utf8"))
       disk.checkedAt = Date.now() - 86_420_000
@@ -231,10 +269,11 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     assert.equal((await capture()).sharedCatalog?.revision, initial.sharedCatalog.revision)
     await qa.stop()
     const next = parseSharedCatalogSnapshot(JSON.parse(valid.snapshot))
-    const previous = next.offers.get(`openai/${fromRelease}`)
+    const previous = next.offers.get(`${fromProvider}/${fromRelease}`)
     assert(previous)
     const updated = JSON.parse(valid.snapshot)
     updated.asOf = new Date().toISOString()
+    for (const source of updated.sources) source.collectedAt = updated.asOf
     updated.offers[0].inputUSDPerMillion = (previous.inputUSDPerMillion ?? 0) + 1
     const updatedBytes = JSON.stringify(updated)
     const updatedSHA = sha256(updatedBytes)
@@ -254,9 +293,9 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     const offlineKnown = JSON.parse(offlineCriteria[`worker|openai/${bootstrapModel}`]!)
     assert.equal(offlineKnown.knowledge.known, true)
     assert.equal(offlineKnown.referencePrice, undefined)
-    assert.equal(JSON.parse(offlineCriteria[`worker|openai/${fromRelease.toUpperCase()}`]!).knowledge, "unknown")
+    assert.equal(JSON.parse(offlineCriteria[`worker|${fromProvider}/${fromRelease.toUpperCase()}`]!).knowledge, "unknown")
     receipt.exactOfflineBootstrap = true
-  }
+  } else assert.equal(initial.sharedCatalog.revision, receipt.prereleaseSHA256)
   assert.equal(errors.length, 0, "Fixture received unexpected requests")
   receipt.status = "passed"
 } finally {
