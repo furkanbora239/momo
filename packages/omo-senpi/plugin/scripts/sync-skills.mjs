@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
-import { dirname, extname, join } from "node:path"
+import { dirname, extname, join, relative } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { createNativeSkillSources } from "./native-skill-sources.mjs"
 import { insertSenpiCompatibilityGuidance } from "./senpi-compatibility-guidance.mjs"
 import { applySenpiSkillRosterOverlay } from "./senpi-skill-roster-overlay.mjs"
 
+import { thirdPartyRelativePaths } from "../../../shared-skills/scripts/frontend-refs-manifest.mjs"
+
+const pinnedFrontendFiles = new Set(thirdPartyRelativePaths())
 const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 const repoRoot = dirname(dirname(pluginRoot))
 const skillsRoot = join(pluginRoot, "skills")
@@ -228,10 +231,10 @@ async function listFiles(root) {
   return files
 }
 
-async function adaptSkillTree(skillRoot, adapter) {
+async function adaptSkillTree(skillRoot, adapter, preserve) {
   const files = await listFiles(skillRoot)
   for (const file of files) {
-    if (!isTextFile(file)) continue
+    if (!isTextFile(file) || preserve?.has(relative(skillRoot, file).replaceAll("\\", "/"))) continue
 
     const before = await readFile(file, "utf8")
     const after = adapter(before)
@@ -277,7 +280,8 @@ export async function syncSkills() {
     const source = join(sharedSkillsRoot, skillName)
     const destination = join(skillsRoot, skillName)
     await cp(source, destination, { filter: shouldCopySkillSource, recursive: true })
-    await adaptSkillTree(destination, (content) => applySharedTierAdaptation(skillName, content))
+    await adaptSkillTree(destination, (content) => applySharedTierAdaptation(skillName, content),
+      skillName === "frontend" ? pinnedFrontendFiles : undefined)
   }
 
   console.log(`synced omo-senpi skills to ${skillsRoot}`)
