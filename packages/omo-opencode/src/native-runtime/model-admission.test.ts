@@ -156,7 +156,43 @@ it("anonymous free manager admission ignores missing credentials but respects pr
     provider: { list: async () => ({ data: h.providers }) },
     integration: { connection: { active: async () => undefined } },
   } as unknown as NativeCatalogContext, homeDirectory: h.home, catalog: h.catalog, managerProviderID: "opencode", managerPublicModelID: "jev-1.13-free", reject: message => { throw new Error(message) } })
-  expect((await admission.assertManagerProvider()).has("opencode")).toBe(true)
+  expect((await admission.assertManagerProvider()).providers.map(provider => provider.id)).toContain("opencode")
   h.controls.writeProviderToggles({ version: 1, disabled: ["opencode"], updatedAt: "test" })
   await expect(admission.assertManagerProvider()).rejects.toThrow("disabled by provider toggle")
+})
+
+it("never borrows authorization from a different anonymous model at the final request boundary", async () => {
+  const h = fixture()
+  const packageName = "@opencode/ai/providers/openai-compatible"
+  const settings = { baseURL: "https://opencode.ai/inference/openai/v1" }
+  const worker = { providerID: "opencode", id: "mimo-v2.6-flash-free" }
+  const sibling = { ...worker, id: "nemotron-3.5-lightning-free" }
+  let modelLists = 0, mismatchAt = 3
+  const context = {
+    provider: { list: async () => ({ data: [...h.providers.slice(0, 1),
+      { id: "opencode", activation: "enabled", integrationID: "opencode", package: packageName, settings }] }) },
+    model: { list: async () => {
+      modelLists++
+      return { data: [worker, sibling].map((model, index) => ({ ...model, modelID: model.id, name: model.id,
+        canonical: index === 0 && modelLists >= mismatchAt ? "other/model" : undefined, enabled: true, status: "active",
+        capabilities: { tools: true, input: ["text"], output: ["text"] }, variants: [], time: { released: 0 },
+        cost: [{ input: 0, output: 0 }], limit: { context: 32000, output: 4096 } })) }
+    } },
+    integration: { connection: { active: async () => undefined } },
+  } as unknown as NativeCatalogContext
+  const catalog = createNativeCatalogAdapter({ context, homeDirectory: h.home, readSharedCatalog: async () => undefined })
+  const admit = (managerProviderID: string) => createNativeModelAdmission({ context, homeDirectory: h.home, catalog, managerProviderID,
+    reject: message => { throw new Error(message) } })
+  const admission = admit("manager")
+  const request = { ...h.request, candidates: [{ ...h.request.candidates[0]!, model: worker, facts: { ...worker, available: true }, knowledge: { model: worker, known: false } }] }
+  await expect(admission.beforeRoutingRequest(request)).rejects.toThrow("eligibility changed")
+  expect(catalog.snapshot().models.map(model => model.id)).toContain(worker.id)
+  modelLists = 0
+  await expect(admission.beforeModelRequest({ ...h.session(true), model: worker })).rejects.toThrow("provider is no longer available")
+  mismatchAt = Infinity
+  await admission.beforeRoutingRequest(request)
+  await admission.beforeModelRequest({ ...h.session(true), model: worker })
+  await expect(admit("opencode").assertManagerProvider()).rejects.toThrow("requires an active OpenCode integration connection")
+  h.controls.writePool({ version: 1, allowed: [{ providerID: sibling.providerID, modelID: sibling.id }], updatedAt: "test" })
+  await expect(admission.beforeModelRequest({ ...h.session(true), model: worker })).rejects.toThrow("allowed pool")
 })

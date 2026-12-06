@@ -643,7 +643,7 @@ describe("native task routing", () => {
     let denied = true
     let guardCalls = 0
     let httpCalls = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => { httpCalls += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } }, candidate: { type: "choice", choice: "worker|connected-provider/free", confidence: 1, probabilities: { "worker|connected-provider/free": 1 } } }, usage: { input_tokens: 1, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guardCalls += 1; if (denied) throw new NativeJevAdmissionError("fixture provider is passive") }, postJson: async () => { httpCalls += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } }, candidate: { type: "choice", choice: "worker|connected-provider/free", confidence: 1, probabilities: { "worker|connected-provider/free": 1 } }, modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 1, output_tokens: 5 } } } } })
     const router = createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } })
     for (let index = 0; index < 3; index += 1) {
       const result = await router.route(input({ decisionId: `unsent-${index}` }))
@@ -658,7 +658,7 @@ describe("native task routing", () => {
     denied = false
     const recovered = await createNativeRouter({ ...deps({ store }), jev: backend, config: { breakerFailures: 3, monthlyBudgetUsd: 1 } }).route(input({ decisionId: "after-reenable" }))
     expect(recovered.kind).toBe("selected")
-    expect(httpCalls).toBe(2)
+    expect(httpCalls).toBe(3)
   })
 
   test("later-stage admission rejection preserves both partial input billing and prior breaker state", async () => {
@@ -745,13 +745,15 @@ describe("native task routing", () => {
     let capturedQuestions: JevQuestionSet = {}
     const client: JevClient = {
       async ask(state: string, questions: JevQuestionSet): Promise<JevCallResult> {
-        capturedState = state
-        capturedQuestions = questions
+        if (questions.candidate) {
+          capturedState = state
+          capturedQuestions = questions
+        }
         const candidates = questions.candidate?.type === "choice" ? questions.candidate.criteria : {}
         const choice = Object.keys(candidates).find((key) => key.startsWith("worker|"))!
         return {
           model: "jev-test",
-          answers: questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : {
+          answers: questions.modelAdequacy ? { modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } } } : questions.topology ? { topology: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } } } : {
             candidate: { type: "choice", choice, confidence: 0.96, probabilities: { [choice]: 1 } },
           },
           usage: { inputTokens: 100, outputTokens: 20 },
@@ -780,7 +782,7 @@ describe("native task routing", () => {
       getApiKey: () => "secret-api-key",
       postJson: async (_url, headers, body) => {
         requestHeaders = headers
-        requestBody = body
+        if ("candidate" in (body as { questions: Record<string, unknown> }).questions) requestBody = body
         const key = "worker|connected-provider/worker-model"
         return {
           status: 200,
@@ -788,6 +790,7 @@ describe("native task routing", () => {
             model: "jev-test",
             answers: {
               candidate: { type: "choice", choice: key, confidence: 0.96, probabilities: { [key]: 1 } },
+              modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } },
               lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
             },
             usage: { input_tokens: 100, output_tokens: 20 },
@@ -825,7 +828,8 @@ describe("native task routing", () => {
     const backend = createNativeJevBackend({
       getApiKey: () => "fixture-key",
       postJson: async (_url, _headers, body) => {
-        const payload = body as { questions: { candidate: { criteria: Record<string, string> } } }
+        const payload = body as { questions: { candidate?: { criteria: Record<string, string> } } }
+        if (!payload.questions.candidate) return { status: 200, body: { answers: { modelAdequacy: { type: "choice", choice: "adequate", confidence: 1, probabilities: { adequate: 1 } } }, usage: { input_tokens: 25, output_tokens: 5 } } }
         criteria = payload.questions.candidate.criteria
         const adequate = Object.entries(criteria).filter(([, serialized]) => {
           const item = JSON.parse(serialized) as { pricesPerMillion: { input: number | string; output: number | string }; contextLength: number; toolCall: boolean }

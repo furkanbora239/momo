@@ -14,7 +14,7 @@ const transports = {
 
 type ProviderID = keyof typeof transports
 type Rates = { readonly inputPerMillion: number; readonly outputPerMillion: number }
-export interface NativeReferencePrice extends Rates {
+interface GitReferencePrice extends Rates {
   readonly kind: "public-api-reference"
   readonly currency: "USD"
   readonly source: string
@@ -23,6 +23,20 @@ export interface NativeReferencePrice extends Rates {
   /** Upstream commit time, not the date on which an individual tariff changed. */
   readonly asOf: string
 }
+
+export interface SharedReferencePrice {
+  readonly kind: "shared-catalog-reference"
+  readonly currency: "USD"
+  readonly source: string
+  readonly revision: string
+  readonly upstreamURL: string
+  readonly checkedAt: number
+  readonly asOf: string
+  readonly inputPerMillion?: number
+  readonly outputPerMillion?: number
+}
+
+export type NativeReferencePrice = GitReferencePrice | SharedReferencePrice
 
 export interface PriceRegistrySnapshot {
   readonly revision: string
@@ -84,13 +98,18 @@ function matchesLayer(layer: ProviderInfo | ModelInfo, transport: (typeof transp
     !Object.keys(layer.headers ?? {}).length && !Object.keys(layer.body ?? {}).length
 }
 
-export function registryPrice(snapshot: PriceRegistrySnapshot | undefined, model: ModelInfo, provider: ProviderInfo | undefined): NativeReferencePrice | undefined {
-  if (!snapshot || !provider || !provider.package || provider.id !== model.providerID || !Object.hasOwn(transports, provider.id)) return
+export function matchesReferenceTransport(model: ModelInfo, provider: ProviderInfo | undefined, requireExplicitEndpoint = false): boolean {
+  if (!provider || !provider.package || provider.id !== model.providerID || !Object.hasOwn(transports, provider.id)) return false
   if ((provider.canonical && provider.canonical !== provider.id) ||
-    (model.canonical && model.canonical !== `${provider.id}/${model.modelID}`)) return
+    (model.canonical && model.canonical !== `${provider.id}/${model.modelID}`)) return false
   const transport = transports[provider.id as ProviderID]
-  if (!matchesLayer(provider, transport) || !matchesLayer(model, transport)) return
-  const key = `${provider.id}/${model.modelID}`
+  if (requireExplicitEndpoint && [provider.settings?.baseURL, provider.settings?.baseUrl, model.settings?.baseURL, model.settings?.baseUrl].every(endpoint => endpoint === undefined)) return false
+  return matchesLayer(provider, transport) && matchesLayer(model, transport)
+}
+
+export function registryPrice(snapshot: PriceRegistrySnapshot | undefined, model: ModelInfo, provider: ProviderInfo | undefined): NativeReferencePrice | undefined {
+  if (!snapshot || !matchesReferenceTransport(model, provider)) return
+  const key = `${model.providerID}/${model.modelID}`
   const rates = Object.hasOwn(snapshot.rates, key) ? snapshot.rates[key] : undefined
   if (!rates) return
   return {

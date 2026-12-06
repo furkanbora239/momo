@@ -1,4 +1,5 @@
 export { createNativeCatalogAdapter } from "./adapter"
+export { readNativeSharedCatalog } from "./shared-snapshot"
 export { connectedNativeProviders, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 export { createNativeControlStores } from "./native-control-stores"
 export type { NativeCatalogAdapter } from "./adapter"

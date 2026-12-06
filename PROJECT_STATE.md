@@ -43,18 +43,16 @@ continuity in the same chat.
   advisor pool disables consultation. `/pool`, `/providers`, `/advisor-pool` and
   `/mcp-policy` expose the active native controls.
 
-The bundled `assets/model-catalog.json` contains reviewed, exact model cards,
-including four OpenAI cards merged in PR #65. Source-backed local research stays
-separate from runtime outcomes and never rewrites bundled cards. Automatic discovery
-is limited to eligible unknown models and pauses if no qualified free research
-executor is available. The public anonymous `opencode/jev-1.13-free` manager and
-verified free official models have separate admission rules from paid/custom models.
-Unknown price or ability remains unknown.
+The native catalog downloads one versioned, validated public snapshot from
+`furkanbora239/momo-model-catalog`. Public evidence is joined onto exact eligible
+transports and never determines endpoint availability, a free entitlement, or
+account cost. Provider-visible facts and reviewed exact bundled cards remain
+available offline. Unknown prices and abilities remain unknown without independent
+source fetching, automatic research, or background Jev classification.
+On-demand native task routing uses the configured audited Jev binding separately;
+the verified public anonymous manager binding remains distinct from account models.
 
-A Git-sourced LiteLLM registry adds **reference** base text-token rates for exact
-supported identities (PR #66). It does not establish a user's billed cost, change
-anonymous/free admission, or replace runtime pricing evidence. The bounded fetch,
-cache limits and provenance are in [the price registry note](notes/native-git-price-registry.md).
+The earlier LiteLLM reader (PR #66) and model research are not active startup paths.
 PR #67 added an **offline** sparse menu scorer and a capped synthetic QA runner in
 `script/offline-menu-router/`. It is an evaluation artifact, not the live Jev
 router or a proven production selection success rate.

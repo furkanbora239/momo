@@ -28,6 +28,7 @@ export function createNativeSessionRuntime(input: {
   resolveOwnedAgentID: (role: NativeTaskRole) => string | undefined
   verifySessionOwner: (session: SessionInfo) => Promise<void>
   beforeModelRequest?: (session: SessionInfo) => Promise<void>
+  beforeTaskTransport?: (task: NativeTask, model: NonNullable<SessionInfo["model"]>) => Promise<void>
   onParentAnswer?: (taskID: string, questionID: string, answer: unknown, replyingSessionID: string) => Promise<void>
   onEvent?: (event: NativeTaskEvent) => Promise<void>
 }): NativeSessionRuntime {
@@ -68,7 +69,8 @@ export function createNativeSessionRuntime(input: {
 
   async function createSession(args: Parameters<NativeTaskRuntime["createSession"]>[0]): Promise<{ sessionID: string }> {
     const api = await client()
-    const sessionID = stableID("ses", args.replacement ? `replacement:${args.taskID}` : args.taskID, 26)
+    const allocationKey = args.allocationGeneration === undefined ? args.taskID : `${args.taskID}:allocation:${args.allocationGeneration}`
+    const sessionID = stableID("ses", args.replacement ? `replacement:${allocationKey}` : allocationKey, 26)
     const agentID = input.resolveOwnedAgentID(args.role)
     if (agentID === undefined) throw new Error(`No installed momo agent is registered for role ${args.role}`)
     const expected: NativeSessionMetadata = {
@@ -109,7 +111,7 @@ export function createNativeSessionRuntime(input: {
     const task = await findTaskBySession(input.repository, args.sessionID)
     const messageID = startMessageID(task.id, task.failedWorkerAttempt !== undefined)
     const api = await client()
-    await admitModelRequest(args.sessionID)
+    await admitModelRequest(args.sessionID, task)
     if (args.deadlineAt !== undefined && Date.now() >= args.deadlineAt) {
       throw new Error("The provider retry window expired before prompt admission. Check availability before creating another task.")
     }
@@ -121,7 +123,7 @@ export function createNativeSessionRuntime(input: {
     if (task === undefined || task.sessionID !== args.sessionID) throw new Error("Cannot resume an unknown native task session")
     const messageID = stableID("msg", `resume:${task.id}:${task.attempts}`, 26)
     const api = await client()
-    await admitModelRequest(args.sessionID)
+    await admitModelRequest(args.sessionID, task)
     launchPrompt(api, args.sessionID, `Resume the existing task from its current session state. Continue the same work and report the result.`, messageID, onLaunchError)
   }
 
@@ -386,9 +388,17 @@ export function createNativeSessionRuntime(input: {
     return session
   }
 
-  async function admitModelRequest(sessionID: string): Promise<void> {
+  async function admitModelRequest(sessionID: string, knownTask?: NativeTask): Promise<void> {
     const session = await ownedSession(sessionID)
     await input.beforeModelRequest?.(session)
+    if (input.beforeTaskTransport === undefined) return
+    const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
+    if (!knownTask && !metadata) return
+    const task = knownTask ?? (metadata && await input.repository.get(metadata.taskID))
+    if (!task || task.sessionID !== session.id || !session.model || !task.model || !sameModel(session.model, task.model)) {
+      throw new Error("Native child session no longer matches its durable model assignment")
+    }
+    await input.beforeTaskTransport(task, session.model)
   }
 
   async function questionIsPending(taskID: string, questionID: string, escalated: boolean): Promise<boolean> {

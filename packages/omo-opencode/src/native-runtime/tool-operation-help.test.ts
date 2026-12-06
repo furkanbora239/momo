@@ -47,6 +47,15 @@ describe("native operation contract", () => {
     }
   })
 
+  test("#given retired maintenance role #when using public role inputs #then validation and discovery omit it", () => {
+    for (const [tool, input] of [["momo_task", taskInput], ["momo_consult", consultInput]] as const) {
+      expect(input.safeParse({ action: "candidates", taskID: "t", role: "catalog-researcher" }).success).toBe(false)
+      expect(JSON.stringify(describeNativeTool({ tool, role: tool === "momo_task" ? "orchestrator" : "worker", operation: "candidates" }).inputSchema)).not.toContain("catalog-researcher")
+    }
+    expect(taskInput.safeParse({ action: "select", taskID: "t", decisionId: "d", role: "catalog-researcher", providerID: "p", modelID: "m" }).success).toBe(false)
+    expect(JSON.stringify(describeNativeTool({ tool: "momo_task", role: "orchestrator", operation: "select" }).inputSchema)).not.toContain("catalog-researcher")
+  })
+
   test("#given existing and brief calls #when validating #then strict action schemas preserve valid contracts", () => {
     expect(taskInput.parse({ action: "create", prompt: "inspect" })).toEqual({ action: "create", prompt: "inspect" })
     expect(taskInput.parse({ action: "wait", taskID: "t", view: "brief", timeoutMs: 1000 })).toMatchObject({ view: "brief" })

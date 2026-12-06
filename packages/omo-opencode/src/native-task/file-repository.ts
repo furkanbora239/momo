@@ -17,6 +17,7 @@ const taskSchema = z.object({
   state: z.enum(["awaiting_selection", "queued", "running", "waiting_question", "waiting_children", "succeeded", "failed", "cancelled", "interrupted"]),
   prompt: z.string(), scope: z.string().optional(), acceptance: z.string().optional(),
   createdAt: z.number(), updatedAt: z.number(), attempts: z.number().int().nonnegative(), progress: z.string().optional(),
+  allocationGeneration: z.number().int().positive().optional(),
   pendingWorkerFailure: z.object({ error: z.string(), observedAt: z.number() }).optional(),
   failedWorkerAttempt: z.object({ model: modelSchema, sessionID: z.string(), decisionId: z.string(), failureID: z.string(),
     reason: z.enum(["rate_limit", "payment_required"]), failedAt: z.number() }).optional(),

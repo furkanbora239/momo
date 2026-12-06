@@ -49,6 +49,9 @@ function isDecisionRecord(value: Record<string, unknown>): value is Record<strin
   if (value.workerPriceCeilingUsd !== undefined && (!isObject(value.workerPriceCeilingUsd) ||
     [value.workerPriceCeilingUsd.input, value.workerPriceCeilingUsd.output].some(rate => typeof rate !== "number" || !Number.isFinite(rate) || rate < 0))) return false
   if (value.jevAttempted !== undefined && typeof value.jevAttempted !== "boolean") return false
+  // Keep well-formed future digests readable; execution only trusts versions it knows.
+  if (value.assessedTransport !== undefined && (typeof value.assessedTransport !== "string" ||
+    !/^v[1-9][0-9]{0,2}:[a-f0-9]{64}$/.test(value.assessedTransport))) return false
   if (value.jevUsage !== undefined && (!isObject(value.jevUsage) || [value.jevUsage.inputTokens, value.jevUsage.outputTokens, value.jevUsage.costUsd].some((amount) => amount !== undefined && (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0)))) return false
   if (value.selected !== undefined) {
     const selected = value.selected

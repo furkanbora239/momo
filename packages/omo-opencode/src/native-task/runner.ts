@@ -1,6 +1,8 @@
 import { workerRetryDeadline } from "./worker-continuity"
 import { errorText } from "./lifecycle"
-import type { NativeTask, NativeTaskRepository, NativeTaskRuntime } from "./types"
+import { applyRoute } from "./guards"
+import { NativeAssessedTransportError } from "../native-routing"
+import type { NativeTask, NativeTaskRepository, NativeTaskRouter, NativeTaskRuntime } from "./types"
 
 export async function runNativeTask(
   task: NativeTask,
@@ -12,6 +14,7 @@ export async function runNativeTask(
     onAllocated: (task: NativeTask) => Promise<void>
     onResume: (task: NativeTask) => Promise<void>
     consumeInPlaceLease: (taskID: string) => boolean
+    revalidateSelected?: NativeTaskRouter["revalidateSelected"]
   },
 ): Promise<void> {
   if (deps.consumeInPlaceLease(task.id)) {
@@ -35,6 +38,7 @@ export async function runNativeTask(
   task.lastActivityAt = deps.now()
   task.startedAt ??= deps.now()
   await deps.save(task)
+  const firstLaunch = task.sessionID === undefined && task.attempts === 1 && !task.maintenance && !task.failedWorkerAttempt
   try {
     if (task.sessionID === undefined) {
       const session = await deps.runtime.createSession({
@@ -44,6 +48,7 @@ export async function runNativeTask(
         role: task.role,
         model: task.model,
         ...(task.failedWorkerAttempt ? { replacement: true as const } : {}),
+        ...(task.allocationGeneration !== undefined ? { allocationGeneration: task.allocationGeneration } : {}),
       })
       task.sessionID = session.sessionID
       await deps.save(task)
@@ -66,6 +71,24 @@ export async function runNativeTask(
     }
     await deps.onResume(task)
   } catch (error) {
+    if (firstLaunch && task.decisionId && task.sessionID && error instanceof NativeAssessedTransportError) {
+      const result = await deps.revalidateSelected?.(task.decisionId, task.parentSessionID, error)
+      if (result?.kind === "awaiting_selection") {
+        // No prompt was issued. Preserve task/decision history, but never reuse
+        // the old empty session with a different caller-selected assignment.
+        task.sessionID = undefined
+        task.role = undefined
+        task.model = undefined
+        task.dispatchStatus = undefined
+        task.dispatchError = undefined
+        task.startedAt = undefined
+        task.attempts = 0
+        task.allocationGeneration = (task.allocationGeneration ?? 0) + 1
+        applyRoute(task, result)
+        await deps.save(task)
+        return
+      }
+    }
     task.error = errorText(error)
     task.workerRetryAt = undefined
     if (task.answerStatus === "pending") task.state = "waiting_question"

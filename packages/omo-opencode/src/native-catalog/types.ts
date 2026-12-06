@@ -8,6 +8,7 @@ import type { NativeCatalogKnowledgeStore } from "./knowledge-store"
 export type NativeCatalogContext = Pick<Plugin.Context, "provider" | "model" | "integration">
 
 export interface NativeCatalogSnapshot {
+  readonly sharedCatalog?: { readonly revision: string; readonly source: string; readonly asOf: string; readonly checkedAt: number; readonly stale: boolean }
   readonly maintenance?: { readonly queued: number; readonly paused: number; readonly running: number; readonly completed: number; readonly failed: number; readonly pauseReasons: readonly string[] }
   readonly unavailableModels?: Readonly<Record<string, { readonly reason: string; readonly until: number }>>
   readonly fetchedAt: string
@@ -20,10 +21,12 @@ export interface NativeCatalogSnapshot {
 }
 
 export interface NativeCatalogModelFacts extends NativeModelFacts {
+  readonly anonymousAccess?: boolean
   readonly published?: import("./published-models").NativePublishedModel
 }
 
 export interface NativeCatalogAdapterOptions {
+  readonly readSharedCatalog?: () => Promise<import("./shared-snapshot").NativeSharedCatalogReading | undefined>
   readonly readPriceRegistry?: () => Promise<import("./reference-prices").PriceRegistrySnapshot | undefined>
   readonly readPublishedModels?: (models: readonly import("@opencode/client").ModelInfo[], providers: readonly import("@opencode/client").ProviderInfo[]) => Promise<ReadonlyMap<string, import("./published-models").NativePublishedModel>>
   readonly readMaintenance?: () => Promise<import("./research-maintenance").NativeResearchMaintenanceEntry[]>

@@ -2,6 +2,7 @@ export { createNativeRouter, type NativeRouter } from "./router"
 export { createJsonlNativeRouterStore } from "./jsonl-store"
 export { createNativeLedgerOutcomeReader } from "./outcome-reader"
 export { createNativeJevAdapter, createNativeJevBackend, type NativeJevBackendDeps } from "./jev-adapter"
+export { NativeAssessedTransportError } from "./assessed-transport"
 export type {
   NativeBreakerRecord,
   NativeCandidate,

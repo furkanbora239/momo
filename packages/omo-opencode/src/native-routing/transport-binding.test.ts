@@ -1,0 +1,212 @@
+import { expect, test } from "bun:test"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import { createNativeCatalogAdapter, type NativeCatalogContext } from "../native-catalog"
+import type { NativeSharedCatalogReading } from "../native-catalog/shared-snapshot"
+import { createNativeTaskEngine } from "../native-task/engine"
+import { FakeNativeTaskRuntime, MemoryNativeTaskRepository } from "../native-task/testing"
+import { NativeAssessedTransportError, transportChanged, transportUnavailable } from "./assessed-transport"
+import { createNativeJevBackend } from "./jev-adapter"
+import { parseNativeLedgerRecord } from "./ledger-validation"
+import { createNativeRouter } from "./router"
+import type { NativeDecisionRecord, NativeLedgerRecord, NativeRouteInput } from "./types"
+
+const alias = { providerID: "openai", id: "worker-alias" }
+const request = { decisionId: "stable-decision", kind: "task", parentRole: "orchestrator", rootSessionID: "root",
+  parentSessionID: "root", prompt: "Check the fixture", topology: "direct" } satisfies NativeRouteInput
+const provider = { id: "openai", canonical: "openai", name: "Fixture", activation: "enabled", package: "@ai-sdk/openai",
+  settings: { baseURL: "https://api.openai.com/v1", apiKey: "never-persist-fixture-key" } } satisfies ProviderInfo
+const model = { ...alias, name: "Fixture alias", modelID: "release-1", canonical: "openai/release-1", enabled: true, status: "active",
+  capabilities: { tools: true, input: ["text"], output: ["text"] }, variants: [], time: { released: 1 },
+  cost: [{ input: 1, output: 2 }], limit: { context: 1000 } } satisfies ModelInfo
+const spare = { ...model, id: "backup", modelID: "release-2", canonical: "openai/release-2" }
+
+function fixture() {
+  const stages: string[] = []
+  const records: NativeLedgerRecord[] = []
+  let current: ModelInfo = model
+  let currentProvider: ProviderInfo = provider
+  let allowed = true
+  let revision = "a".repeat(64)
+  let changeAt: ((stage: string) => void) | undefined
+  const catalog = createNativeCatalogAdapter({
+    context: {
+      provider: { list: async () => ({ data: [currentProvider] }) },
+      model: { list: async () => ({ data: [current, spare] }) },
+      integration: { connection: { active: async () => undefined } },
+    } as unknown as NativeCatalogContext,
+    readPool: () => ({ version: 1, allowed: [], updatedAt: "fixture" }),
+    readToggles: () => ({ version: 1, disabled: [], updatedAt: "fixture" }),
+    readHealth: () => ({}),
+    readSharedCatalog: async (): Promise<NativeSharedCatalogReading> => {
+      const asOf = "2026-12-06T00:00:00Z"
+      return { snapshot: { asOf, producerRevision: "a".repeat(40), aliasTableSHA256: "b".repeat(64),
+        sources: new Map(), runs: new Map(), offers: new Map([["openai/release-1", {
+          providerID: "openai", modelID: "release-1", releaseID: null, sourceID: "models.dev", inputUSDPerMillion: null, outputUSDPerMillion: null,
+        }]]) },
+        manifest: { schemaVersion: 1, bytes: 1, sha256: revision, path: `snapshots/${revision}.json`, asOf },
+        source: "https://fixture.test/snapshot", stale: false, checkedAt: 1 }
+    },
+    fetchImpl: (() => { throw new Error("Unexpected live discovery") }) as typeof fetch,
+  })
+  const deps = {
+    ...catalog, pool: { isAllowed: (ref: { id: string }) => allowed || ref.id !== alias.id },
+    config: { disableCatalogResearch: true },
+    store: { load: async () => [...records], append: async (record: NativeLedgerRecord) => { records.push(structuredClone(record)) },
+      exportLines: async () => records.map(row => JSON.stringify(row)) },
+    jev: createNativeJevBackend({ session: "fixture", getApiKey: () => "never-persist-jev-token", maxAttempts: 1,
+      async postJson(_url, _headers, body) {
+        const stage = Object.keys((body as { questions: object }).questions)[0]!
+        stages.push(stage)
+        changeAt?.(stage)
+        const choice = stage === "candidate" ? `worker|${alias.providerID}/${alias.id}` : "adequate"
+        return { status: 200, body: { answers: { [stage]: { type: "choice", choice, confidence: 0.95, probabilities: { [choice]: 1 } } },
+          usage: { input_tokens: 100, output_tokens: 1 } } }
+      },
+    }),
+  }
+  return { router: createNativeRouter(deps), restart: () => createNativeRouter(deps), catalog, stages, records,
+    latest: () => records.filter((record): record is NativeDecisionRecord => record.type === "decision").at(-1)!,
+    onStage: (change: (stage: string) => void) => { changeAt = change },
+    changeModel: (patch: Partial<ModelInfo>) => { current = { ...current, ...patch } },
+    changeProvider: (patch: Partial<ProviderInfo>) => { currentProvider = { ...currentProvider, ...patch } },
+    revoke: () => { allowed = false }, refreshPublicRevision: () => { revision = "c".repeat(64) },
+  }
+}
+
+const freshWorkers = expect.arrayContaining([
+  expect.objectContaining({ role: "worker", model: alias }),
+  expect.objectContaining({ role: "worker", model: { providerID: "openai", id: "backup" } }),
+])
+
+test("stable exact transport survives unrelated public refresh and durable reload", async () => {
+  const f = fixture()
+  f.onStage(stage => { if (stage === "modelAdequacy") f.refreshPublicRevision() })
+  expect(await f.router.route(request)).toMatchObject({ kind: "selected", model: alias })
+  const record = f.latest()
+  expect(record.request.candidates[0]?.facts.sharedCatalog?.revision).toBe("a".repeat(64))
+  expect(record.candidateSnapshots.at(-1)?.candidates[0]?.facts.sharedCatalog?.revision).toBe("c".repeat(64))
+  expect(record.assessedTransport).toMatch(/^v1:[a-f0-9]{64}$/)
+  expect(parseNativeLedgerRecord(record)).toEqual(record)
+  f.changeProvider({ settings: { baseUrl: "https://API.OPENAI.COM:443/v1" } })
+  expect(await f.restart().revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "selected", model: alias })
+  await f.router.assertExecutionTransport(request.decisionId, "root", alias)
+  await f.router.recordDispatch(request.decisionId, { model: alias, role: "worker", taskId: "task", sessionId: "session" }, "root")
+  expect(f.latest().selected?.sessionId).toBe("session")
+  expect(f.stages).toEqual(["candidate", "modelAdequacy"])
+  const serialized = JSON.stringify({ records: f.records, snapshot: f.catalog.snapshot() })
+  expect(serialized).not.toContain("never-persist-")
+  expect(serialized).not.toContain("api.openai.com")
+  expect(JSON.stringify(f.catalog.snapshot())).not.toContain(record.assessedTransport!)
+})
+
+test.each([
+  ["before assessment", "candidate", { modelID: "release-3" }, ["candidate"]],
+  ["during assessment: model transport", "modelAdequacy", { modelID: "release-3" }, ["candidate", "modelAdequacy"]],
+  ["during assessment: model canonical", "modelAdequacy", { canonical: "openai/release-3" }, ["candidate", "modelAdequacy"]],
+  ["during assessment: model SDK", "modelAdequacy", { package: "@ai-sdk/anthropic" }, ["candidate", "modelAdequacy"]],
+  ["during assessment: model endpoint", "modelAdequacy", { settings: { baseURL: "https://api.openai.com/v2" } }, ["candidate", "modelAdequacy"]],
+] as const)("%s rejects old evidence for an otherwise eligible alias", async (_title, when, patch, stages) => {
+  const f = fixture()
+  f.onStage(stage => { if (stage === when) f.changeModel(patch) })
+  expect(await f.router.route(request)).toMatchObject({ kind: "awaiting_selection", reason: transportChanged,
+    candidates: freshWorkers })
+  expect(f.latest().selected).toBeUndefined()
+  expect(f.latest().jevUsage?.inputTokens).toBe(stages.length * 100)
+  expect(f.stages).toEqual([...stages])
+  expect(await f.router.select(request.decisionId, alias, "worker", "root")).toMatchObject({ kind: "selected", model: alias })
+  expect(f.latest().selected?.by).toBe("caller")
+  expect(f.stages).toEqual([...stages])
+})
+
+test("revoked admission stays ineligible, even with an exact transport", async () => {
+  const f = fixture()
+  f.onStage(stage => { if (stage === "modelAdequacy") f.revoke() })
+  const routed = await f.router.route(request)
+  expect(routed).toMatchObject({ kind: "awaiting_selection", reason: "jev returned an ineligible candidate" })
+  if (routed.kind !== "awaiting_selection") throw new Error("Missing caller choices")
+  expect(new Set(routed.candidates.map(candidate => candidate.model.id))).toEqual(new Set(["backup"]))
+})
+
+test.each([
+  { settings: {} },
+  { settings: { baseURL: "https://user:never-persist-fixture@fixture.test/v1" } },
+  { settings: { baseURL: "https://fixture.test/v1?token=never-persist-fixture" } },
+  { headers: { "x-routing-key": "never-persist-fixture" } },
+  { settings: { baseURL: "https://fixture.test/v1", deployment: "unverified-deployment" } },
+] satisfies Partial<ProviderInfo>[])("an unprovable transport is still offered without automatic dispatch (%#)", async patch => {
+  const f = fixture()
+  f.changeProvider(patch)
+  expect(await f.router.route(request)).toMatchObject({ kind: "awaiting_selection", reason: transportUnavailable,
+    candidates: freshWorkers })
+  expect(f.stages).toEqual(["candidate"])
+  expect(JSON.stringify(f.records)).not.toContain("never-persist-")
+})
+
+test("queued task with a rebound provider does not allocate a session or call Jev again", async () => {
+  const f = fixture()
+  const runtime = new FakeNativeTaskRuntime()
+  const engine = createNativeTaskEngine({ router: f.router, repository: new MemoryNativeTaskRepository(), runtime, maxConcurrent: 1 })
+  const work = { callerSessionID: "root", topology: "direct" as const }
+  const first = await engine.create({ ...work, prompt: "occupy the slot" })
+  const queued = await engine.create({ ...work, prompt: "run once the slot is free" })
+  expect(queued.state).toBe("queued")
+  expect(runtime.starts).toHaveLength(1)
+  f.changeProvider({ settings: { baseURL: "https://api.openai.com/v2" } })
+  await engine.onEvent({ id: "slot-finished", sessionID: first.sessionID!, type: "execution.succeeded", result: "done" })
+  expect(await engine.status(queued.id, "root")).toMatchObject({ state: "awaiting_selection", error: transportChanged })
+  expect(runtime.starts).toHaveLength(1)
+  expect(f.stages).toEqual(["candidate", "modelAdequacy", "candidate", "modelAdequacy"])
+})
+
+test("dispatch and final execution refuse an alias rebound after queued revalidation", async () => {
+  const f = fixture()
+  expect((await f.router.route(request)).kind).toBe("selected")
+  expect((await f.router.revalidateSelected(request.decisionId, "root")).kind).toBe("selected")
+  f.changeProvider({ settings: { baseURL: "https://api.openai.com/v2" } })
+  await expect(f.router.recordDispatch(request.decisionId, { model: alias, role: "worker", taskId: "task", sessionId: "session" }, "root"))
+    .rejects.toBeInstanceOf(NativeAssessedTransportError)
+  await expect(f.router.assertExecutionTransport(request.decisionId, "root", alias)).rejects.toThrow(transportChanged)
+  expect(f.latest().selected?.sessionId).toBeUndefined()
+})
+
+test("a first launch denied at prompt admission parks the task for explicit reselection", async () => {
+  const f = fixture()
+  const repository = new MemoryNativeTaskRepository()
+  const runtime = new FakeNativeTaskRuntime()
+  const sessions: string[] = []
+  let prompts = 0
+  runtime.createSession = async ({ taskID, allocationGeneration }) => {
+    const sessionID = `session:${taskID}:${allocationGeneration ?? 0}`
+    sessions.push(sessionID)
+    return { sessionID }
+  }
+  runtime.start = async ({ sessionID }) => {
+    const task = (await repository.list()).find(item => item.sessionID === sessionID)!
+    f.changeModel({ modelID: "release-3" })
+    await f.router.assertExecutionTransport(task.decisionId!, task.parentSessionID, task.model!)
+    prompts++
+  }
+  const engine = createNativeTaskEngine({ router: f.router, repository, runtime })
+  const parked = await engine.create({ callerSessionID: "root", prompt: "check before sending", topology: "direct" })
+  expect(parked).toMatchObject({ state: "awaiting_selection", error: transportChanged, attempts: 0 })
+  expect(parked.sessionID).toBeUndefined()
+  expect(prompts).toBe(0)
+  const selected = await engine.select(parked.id, "root", { providerID: "openai", id: "backup" }, "worker")
+  expect(selected).toMatchObject({ state: "running", model: { id: "backup" }, attempts: 1 })
+  expect(sessions).toEqual([`session:${parked.id}:0`, `session:${parked.id}:1`])
+  expect(prompts).toBe(1)
+  expect(f.stages).toEqual(["candidate", "modelAdequacy"])
+})
+
+test("historical Jev selections and future digest versions decode but do not auto-dispatch", async () => {
+  for (const assessedTransport of [undefined, `v2:${"f".repeat(64)}`]) {
+    const f = fixture()
+    expect((await f.router.route(request)).kind).toBe("selected")
+    const historic = { ...f.latest(), assessedTransport }
+    expect(parseNativeLedgerRecord(historic)).toEqual(historic)
+    f.records.push(historic)
+    const restarted = f.restart()
+    expect(await restarted.revalidateSelected(request.decisionId, "root")).toMatchObject({ kind: "awaiting_selection", reason: transportUnavailable })
+    expect(f.stages).toHaveLength(2)
+  }
+})

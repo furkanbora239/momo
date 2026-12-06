@@ -1,4 +1,4 @@
-import type { ProviderInfo } from "@opencode/client"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import type { ProviderHealthEntry, ProviderHealthSnapshot } from "../shared/provider-health"
 import type { ProviderToggles } from "../shared/provider-toggles"
@@ -25,13 +25,26 @@ export function nativeProviderBlockReason(
   return undefined
 }
 
+type ConnectedProviders = {
+  providers: ProviderInfo[]
+  publicOnlyProviders: string[]
+  publicModelKeys: Set<string>
+  unavailable: Record<string, { reason: string; until?: number; statusCode?: number }>
+}
+
+export function isNativeModelProviderConnected(current: ConnectedProviders, model: NativeModelRef): boolean {
+  return current.providers.some(provider => provider.id === model.providerID) &&
+    (!current.publicOnlyProviders.includes(model.providerID) || current.publicModelKeys.has(`${model.providerID}/${model.id}`))
+}
+
 export async function connectedNativeProviders(input: {
   context: NativeCatalogContext
   toggles: () => ProviderToggles
   health: () => ProviderHealthSnapshot
   now: () => number
   publicModels?: readonly NativeModelRef[]
-}): Promise<{ providers: ProviderInfo[]; publicOnlyProviders: string[]; unavailable: Record<string, { reason: string; until?: number; statusCode?: number }> }> {
+  allowPublicModel?: (provider: ProviderInfo, ref: NativeModelRef, model: ModelInfo | undefined) => boolean
+}): Promise<ConnectedProviders> {
   const registered = (await input.context.provider.list()).data
   const connectionStates = await Promise.all(registered.map(async (provider) => ({
     provider,
@@ -46,11 +59,17 @@ export async function connectedNativeProviders(input: {
   const toggles = input.toggles(), health = input.health(), now = input.now()
   const unavailable: Record<string, { reason: string; until?: number; statusCode?: number }> = {}
   const publicOnlyProviders: string[] = []
+  const publicModelKeys = new Set<string>()
+  const modelByKey = new Map(currentModels.map(model => [`${model.providerID}/${model.id}`, model]))
   const providers = latest.flatMap((provider) => {
     const previous = observed.get(provider.id)
     const bindingChanged = !previous || previous.provider.integrationID !== provider.integrationID
-    const publicAccess = isOfficialPublicProvider(provider) && input.publicModels?.some(model => model.providerID === provider.id
-      && isOfficialPublicProvider(provider, currentModels.find(current => current.providerID === model.providerID && current.id === model.id)))
+    const publicRefs = isOfficialPublicProvider(provider) ? input.publicModels?.filter(model => {
+      if (model.providerID !== provider.id) return false
+      const current = modelByKey.get(`${model.providerID}/${model.id}`)
+      return input.allowPublicModel ? input.allowPublicModel(provider, model, current) : isOfficialPublicProvider(provider, current)
+    }) ?? [] : []
+    const publicAccess = publicRefs.length > 0
     const reason = nativeProviderBlockReason(provider, toggles, health, now) ??
       (bindingChanged ? "provider integration changed during admission" : !previous.connected && !publicAccess ? "no active OpenCode integration connection" : undefined)
     if (reason !== undefined) {
@@ -60,7 +79,8 @@ export async function connectedNativeProviders(input: {
       return []
     }
     if (!previous?.connected && publicAccess) publicOnlyProviders.push(provider.id)
+    for (const ref of publicRefs) publicModelKeys.add(`${ref.providerID}/${ref.id}`)
     return [provider]
   })
-  return { providers, publicOnlyProviders, unavailable }
+  return { providers, publicOnlyProviders, publicModelKeys, unavailable }
 }

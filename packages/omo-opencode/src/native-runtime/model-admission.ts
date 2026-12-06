@@ -5,6 +5,10 @@ import type { NativeJevRequest } from "../native-routing"
 import { createProviderHealthStore } from "../shared/provider-health"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import { isModelAllowed } from "../shared/model-pool"
+import { isOfficialPublicProvider, knownNativeAnonymousModel } from "../native-catalog/public-provider"
+import { isNativeModelProviderConnected } from "../native-catalog/provider-admission"
+import type { ModelInfo, ProviderInfo } from "@opencode/client"
+import type { NativeModelRef } from "../native-routing"
 
 export function createNativeModelAdmission(input: {
   context: NativeCatalogContext
@@ -18,16 +22,36 @@ export function createNativeModelAdmission(input: {
   const health = createProviderHealthStore(() => resolveNativeCatalogHealthDirectory(input.homeDirectory))
 
   function publicModels() {
-    const models = input.catalog.snapshot().models.filter(model => model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0 && model.priceSource !== "unknown")
+    const models = input.catalog.snapshot().models.filter(model => model.anonymousAccess === true)
     return input.managerPublicModelID ? [...models, { providerID: input.managerProviderID, id: input.managerPublicModelID }] : models
   }
 
-  async function assertManagerProvider(): Promise<ReadonlySet<string>> {
-    const current = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels() })
+  function allowPublicModel(provider: ProviderInfo, ref: NativeModelRef, model: ModelInfo | undefined): boolean {
+    if (ref.providerID === input.managerProviderID && ref.id === input.managerPublicModelID) return isOfficialPublicProvider(provider, model)
+    return !!model && knownNativeAnonymousModel(provider, model)
+  }
+
+  function connected() {
+    return connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels(), allowPublicModel })
+  }
+
+  async function assertManagerProvider() {
+    const current = await connected()
     if (!current.providers.some((provider) => provider.id === input.managerProviderID)) {
       input.reject(`Jev provider ${input.managerProviderID} is unavailable: ${current.unavailable[input.managerProviderID]?.reason ?? "not registered"}`)
     }
-    return new Set(current.providers.map((provider) => provider.id))
+    if (current.publicOnlyProviders.includes(input.managerProviderID) && (!input.managerPublicModelID ||
+      !isNativeModelProviderConnected(current, { providerID: input.managerProviderID, id: input.managerPublicModelID }))) {
+      input.reject(`Jev provider ${input.managerProviderID} requires an active OpenCode integration connection`)
+    }
+    return current
+  }
+
+  function workerProviderConnected(current: Awaited<ReturnType<typeof connected>>, model: NativeModelRef) {
+    // The separate public manager binding is not permission to run a worker.
+    if (current.publicOnlyProviders.includes(model.providerID) &&
+      model.providerID === input.managerProviderID && model.id === input.managerPublicModelID) return false
+    return isNativeModelProviderConnected(current, model)
   }
 
   async function beforeRoutingRequest(request: NativeJevRequest): Promise<void> {
@@ -38,7 +62,7 @@ export function createNativeModelAdmission(input: {
     const providers = await assertManagerProvider()
     const pool = controls.readPool()
     for (const candidate of request.candidates) {
-      if (!allowed.has(`${candidate.model.providerID}/${candidate.model.id}`) || !providers.has(candidate.model.providerID)
+      if (!allowed.has(`${candidate.model.providerID}/${candidate.model.id}`) || !workerProviderConnected(providers, candidate.model)
         || !isModelAllowed(pool, candidate.model.providerID, candidate.model.id)
         || !input.catalog.pool.isAllowed(candidate.model)
         || (candidate.role === "advisor" && !input.catalog.pool.isConsultationAllowed(candidate.model))) input.reject("Native catalog eligibility changed before the Jev request")
@@ -49,12 +73,12 @@ export function createNativeModelAdmission(input: {
     if (!session.model) input.reject("Native session has no model assignment")
     const model = { providerID: session.model.providerID, id: session.model.id }
     const current = await input.catalog.catalog.listAvailable()
-    const providers = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels() })
+    const providers = await connected()
     if (!current.some((item) => item.available && item.providerID === model.providerID && item.id === model.id)) input.reject("Native session model is no longer available")
     // The root model is the user's /models selection; the pool governs children.
     if (session.parentID !== undefined && (!input.catalog.pool.isAllowed(model)
       || (session.agent === "momo-advisor" && !input.catalog.pool.isConsultationAllowed(model)))) input.reject("Native child model is no longer in its allowed pool")
-    if (!providers.providers.some((provider) => provider.id === model.providerID && provider.activation !== "disabled")) input.reject("Native session provider is no longer available")
+    if (!workerProviderConnected(providers, model)) input.reject("Native session provider is no longer available")
     const blocked = health.readProviderHealth()[model.providerID.trim().toLowerCase()]
     if (isProviderDisabled(controls.readProviderToggles(), model.providerID) || (blocked && !isObsoleteNativeDiscoveryFailure(blocked) && Date.now() < blocked.unavailableUntil)) input.reject("Native provider became unavailable before execution")
     if (session.parentID !== undefined && !isModelAllowed(controls.readPool(), model.providerID, model.id)) input.reject("Native child model left the allowed pool before execution")
@@ -66,7 +90,7 @@ export function createNativeModelAdmission(input: {
     const pool = controls.readPool()
     for (const { input: entry } of batch.entries) {
       const model = entry.model
-      if (!providers.has(model.providerID) || !available.some(row => row.available && row.providerID === model.providerID && row.id === model.id)
+      if (!workerProviderConnected(providers, model) || !available.some(row => row.available && row.providerID === model.providerID && row.id === model.id)
         || !isModelAllowed(pool, model.providerID, model.id) || !input.catalog.pool.isAllowed(model)) input.reject("Classification model eligibility changed before the Jev request")
     }
   }

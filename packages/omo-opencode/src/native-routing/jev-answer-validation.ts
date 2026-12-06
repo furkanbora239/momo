@@ -17,6 +17,7 @@ export function isJevAnswer(value: unknown, candidates: readonly NativeCandidate
   const selectedKey = `${answer.role}|${model.providerID}/${model.id}`
   if (!allowedKeys.has(selectedKey) || typeof probabilities[selectedKey] !== "number") return false
   if (answer.lane !== undefined && answer.lane !== "direct" && answer.lane !== "department") return false
+  if (answer.modelAdequacy !== undefined && answer.modelAdequacy !== "adequate" && answer.modelAdequacy !== "inadequate" && answer.modelAdequacy !== "unknown") return false
   if (answer.laneConfidence !== undefined && (typeof answer.laneConfidence !== "number" || !Number.isFinite(answer.laneConfidence) || answer.laneConfidence < 0 || answer.laneConfidence > 1)) return false
   if (answer.usage !== undefined) {
     if (!answer.usage || typeof answer.usage !== "object" || Array.isArray(answer.usage)) return false

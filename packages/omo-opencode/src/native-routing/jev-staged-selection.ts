@@ -1,5 +1,5 @@
 import { NativeJevUsageError } from "./jev-usage"
-import { hasValidProbabilityMass } from "./probability-mass"
+import { validatedJevChoice } from "./jev-choice"
 import { presentReferencePrice } from "../native-catalog/price-presentation"
 import { NativeTopologyFailure, type NativeTopologyDecision } from "./topology-failure"
 import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
@@ -32,19 +32,8 @@ export function candidateCriteria(candidates: readonly NativeCandidate[]): Recor
       ...(boundedText(published.family, 160) ? { family: boundedText(published.family, 160) } : {}),
       ...(typeof published.reasoning === "boolean" ? { reasoning: published.reasoning } : {}),
     } : undefined
-    return [key(candidate), JSON.stringify({ displayName: boundedText(facts.displayName, 160), family: boundedText(facts.family, 160), canonical: boundedText(facts.canonical, 256), published: publishedMetadata, role: candidate.role, model, pricesPerMillion: { input: facts.inputPricePerMillion ?? "unknown", output: facts.outputPricePerMillion ?? "unknown" }, priceCurrency: facts.priceCurrency ?? "unknown", priceOrigin: facts.priceOrigin ?? facts.priceSource ?? "unknown", priceLabel: "Listed rates, not verified account billing", referencePrice: presentReferencePrice(facts.referencePrice), contextLength: facts.contextLength ?? "unknown", toolCall: facts.toolCall ?? "unknown", capabilities: facts.capabilities ?? "unknown", inputModalities: facts.inputModalities ?? "unknown", outputModalities: facts.outputModalities ?? "unknown", knowledge: knowledge.known ? knowledge : "unknown" })]
+    return [key(candidate), JSON.stringify({ displayName: boundedText(facts.displayName, 160), family: boundedText(facts.family, 160), canonical: boundedText(facts.canonical, 256), published: publishedMetadata, role: candidate.role, model, pricesPerMillion: { input: facts.inputPricePerMillion ?? "unknown", output: facts.outputPricePerMillion ?? "unknown" }, priceCurrency: facts.priceCurrency ?? "unknown", priceOrigin: facts.priceOrigin ?? facts.priceSource ?? "unknown", priceLabel: "Listed rates, not verified account billing", referencePrice: presentReferencePrice(facts.referencePrice), sharedCatalog: facts.sharedCatalog ?? "unknown", contextLength: facts.contextLength ?? "unknown", toolCall: facts.toolCall ?? "unknown", capabilities: facts.capabilities ?? "unknown", inputModalities: facts.inputModalities ?? "unknown", outputModalities: facts.outputModalities ?? "unknown", knowledge: knowledge.known ? knowledge : "unknown" })]
   }))
-}
-
-export function validatedJevChoice(result: JevCallResult, name: string, criteria: Record<string, string>) {
-  const answer = result.answers[name]
-  if (!answer || answer.type !== "choice" || !Object.hasOwn(criteria, answer.choice) ||
-    !Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1 ||
-    !answer.probabilities || typeof answer.probabilities !== "object" || Array.isArray(answer.probabilities)) throw new Error(`malformed Jev ${name} response`)
-  const entries = Object.entries(answer.probabilities)
-  if (entries.length === 0 || entries.some(([entry, probability]) => !Object.hasOwn(criteria, entry) || !Number.isFinite(probability) || probability < 0 || probability > 1) ||
-    !Object.hasOwn(answer.probabilities, answer.choice) || !hasValidProbabilityMass(entries.map(([, probability]) => probability))) throw new Error(`malformed Jev ${name} response`)
-  return answer
 }
 
 /** Hierarchical conditional selection keeps every eligible model represented at each split. */

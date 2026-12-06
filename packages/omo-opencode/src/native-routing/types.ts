@@ -53,6 +53,7 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly canonical?: string
   readonly published?: NativePublishedModelMetadata
   readonly referencePrice?: import("../native-catalog/reference-prices").NativeReferencePrice
+  readonly sharedCatalog?: import("../native-catalog/shared-snapshot-facts").NativeSharedCatalogEvidence
   readonly available: boolean
   readonly priceSource?: "models.dev" | "opencode.model.list" | "provider" | "configuration" | "unknown"
   readonly priceCurrency?: "USD" | "unknown"
@@ -156,6 +157,8 @@ export interface NativeJevAnswer {
   readonly role: NativeRole | string
   readonly model: NativeModelRef
   readonly confidence: number
+  /** On-demand task-specific veto, distinct from the conditional preference. */
+  readonly modelAdequacy?: "adequate" | "inadequate" | "unknown"
   readonly probabilities: Readonly<Record<string, number>>
   readonly rationale?: string
   readonly lane?: "direct" | "department"
@@ -174,7 +177,7 @@ export interface NativeJev {
   readonly billingBinding?: NativeJevBillingBinding
   /** Catalog warmup runs before the routing paid-call queue is acquired. */
   prepare?(request: NativeJevRequest): Promise<void> | void
-  choose(request: NativeJevRequest, audit?: NativeJevCallAudit): Promise<NativeJevAnswer>
+  choose(request: NativeJevRequest, audit?: NativeJevCallAudit, beforeAssessment?: (candidate: NativeCandidate) => Promise<void>): Promise<NativeJevAnswer>
 }
 
 export interface NativeJevCallAudit {
@@ -205,6 +208,10 @@ export interface NativeJevHttpAttempt {
 
 export interface NativeCatalog {
   listAvailable(): Promise<readonly NativeModelFacts[]> | readonly NativeModelFacts[]
+  /** Private binding of the exact row used for routing; never a public catalog fact. */
+  capturedTransport?(facts: NativeModelFacts): string | undefined
+  /** Independently resolve the current native alias, without public cache data. */
+  readTransport?(model: NativeModelRef): Promise<string | undefined>
 }
 
 export interface NativePool {
@@ -241,6 +248,8 @@ export interface NativeDecisionRecord {
   readonly jevFailure?: { readonly message: string; readonly rawResponse?: unknown }
   readonly probabilities?: Readonly<Record<string, number>>
   readonly selected?: { readonly role: NativeRole; readonly model: NativeModelRef; readonly by: "jev" | "caller" | "runtime"; readonly taskId?: string; readonly sessionId?: string }
+  /** Versioned digest of the transport verified for this Jev finalist. */
+  readonly assessedTransport?: string
   readonly workerPriceCeilingUsd?: { readonly input: number; readonly output: number }
   readonly workerReplacementScope?: "model" | "provider" | "retry_original"
   readonly outcome?: NativeOutcomeFact
@@ -266,6 +275,7 @@ export interface NativeRouterStore {
 }
 
 export interface NativeRouterConfig {
+  readonly disableCatalogResearch?: boolean
   readonly confidenceThreshold?: number
   readonly breakerFailures?: number
   readonly breakerCooldownMs?: number
