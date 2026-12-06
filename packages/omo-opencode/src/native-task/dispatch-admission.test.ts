@@ -39,11 +39,25 @@ test.each(["root", "foreground"] as const)("maintenance rechecks %s activity aft
   busy = true
   if (source === "foreground") {
     const maintenance = (await h.repository.list())[0]!
-    await h.repository.save({ ...maintenance, id: "foreground", maintenance: undefined, state: "awaiting_selection" })
+    await h.repository.save({ ...maintenance, id: "foreground", maintenance: undefined, state: "queued", routeStatus: "pending" })
   }
   release()
   const task = await creating
   expect(task.state).toBe("queued")
   expect(task.sessionID).toBeUndefined()
   expect(h.runtime.starts).toHaveLength(0)
+})
+
+test.each([true, false])("persists and dispatches the revalidated effort (still offered: %s)", async offered => {
+  const h = createHarness()
+  const selected = { kind: "selected" as const, decisionId: "decision", role: "worker" as const, model: { providerID: "test", id: "model" } }
+  h.router.routeResult = () => ({ ...selected, variant: "high" })
+  h.router.revalidateSelected = async () => ({ ...selected, variant: offered ? "high" : undefined })
+  const create = h.runtime.createSession.bind(h.runtime)
+  let dispatched: string | undefined
+  h.runtime.createSession = args => { dispatched = args.variant; return create(args) }
+  const task = await h.engine.create({ callerSessionID: "root", prompt: "bounded task" })
+  expect(task.state).toBe("running")
+  expect(dispatched).toBe(offered ? "high" : undefined)
+  expect((await h.repository.get(task.id))?.variant).toBe(dispatched)
 })

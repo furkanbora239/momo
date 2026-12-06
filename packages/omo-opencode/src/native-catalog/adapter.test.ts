@@ -230,7 +230,7 @@ describe("native catalog adapter", () => {
     expect(await adapter.catalog.listAvailable()).toMatchObject([{ inputPricePerMillion: 0, outputPricePerMillion: 0, priceSource: "configuration" }])
   })
 
-  it("uses an identity-matched published price claim for zero-cost SDK rows while leaving unpriced zero rows unknown", async () => {
+  it("ignores historical price claims without a current endpoint binding", async () => {
     const root = mkdtempSync(join(tmpdir(), "momo-native-price-source-"))
     try {
       const knowledgeStore = createNativeCatalogKnowledgeStore(join(root, "catalog-knowledge.json"))
@@ -258,7 +258,7 @@ describe("native catalog adapter", () => {
 
       await adapter.refresh()
       expect(await adapter.catalog.listAvailable()).toEqual([
-        expect.objectContaining({ id: "verified-zero", inputPricePerMillion: 0, outputPricePerMillion: 0, priceCurrency: "USD", priceSource: "provider", priceOrigin: source }),
+        expect.objectContaining({ id: "verified-zero", priceCurrency: "unknown", priceSource: "unknown" }),
         expect.objectContaining({ id: "unknown-zero", priceSource: "unknown", priceCurrency: "unknown" }),
         expect.objectContaining({ id: "priced", inputPricePerMillion: 0.1, outputPricePerMillion: 0.3, priceSource: "opencode.model.list", priceCurrency: "USD" }),
       ])

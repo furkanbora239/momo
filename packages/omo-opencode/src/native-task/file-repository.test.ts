@@ -19,7 +19,7 @@ async function setupPath(): Promise<string> {
 function task(): NativeTask {
   return {
     id: "task-a", rootTaskID: "task-a", rootSessionID: "session-root", parentSessionID: "session-root",
-    kind: "task", parentRole: "orchestrator", role: "worker", model: { providerID: "p", id: "m" },
+    kind: "task", parentRole: "orchestrator", role: "worker", variant: "high", model: { providerID: "p", id: "m" },
     state: "running", prompt: "build", createdAt: 1, updatedAt: 1, attempts: 1,
     activeTools: [], childTaskIDs: [], processedEventIDs: [], lastActivityAt: 1,
   }

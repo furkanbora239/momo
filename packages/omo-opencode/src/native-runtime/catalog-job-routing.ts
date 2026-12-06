@@ -5,7 +5,7 @@ import type { ManagerConfig } from "../config/schema/decision-engine"
 import type { NativeCatalogAdapter } from "../native-catalog/adapter"
 import { createJobClassDefinitions } from "../native-catalog/job-class-definitions"
 import { jobClassificationFingerprint } from "../native-catalog/job-classification-identity"
-import { hasUsableModelKnowledge } from "../native-catalog"
+import { hasPublishedDescription, hasUsableModelKnowledge } from "../native-catalog"
 import { jobClassificationInput } from "../native-catalog/job-classification-input"
 import type { JobClassificationBatch } from "../native-catalog/job-classification-codec"
 import type { JobClassificationInput } from "../native-catalog/job-classification-types"
@@ -46,7 +46,7 @@ export function createCatalogJobRouting(options: CatalogJobRoutingOptions) {
     for (const model of models) {
       if (!model.available || !await catalog.pool.isAllowed(model)) continue
       const knowledge = await catalog.knowledge.get(model)
-      if (options.waitForKnowledge && !hasUsableModelKnowledge(knowledge)) continue
+      if (options.waitForKnowledge && !hasPublishedDescription(model) && !hasUsableModelKnowledge(knowledge)) continue
       inputs.push(jobClassificationInput(model, knowledge))
     }
     return inputs
@@ -57,7 +57,8 @@ export function createCatalogJobRouting(options: CatalogJobRoutingOptions) {
     const knowledge = catalog.knowledge.get(model)
     // The concrete native adapter reads knowledge synchronously. An unexpected
     // asynchronous implementation cannot provide a trusted synchronous cache view.
-    if (knowledge instanceof Promise || options.waitForKnowledge && !hasUsableModelKnowledge(knowledge)) return undefined
+    if (knowledge instanceof Promise) return undefined
+    if (options.waitForKnowledge && !hasPublishedDescription(facts) && !hasUsableModelKnowledge(knowledge)) return undefined
     return jobClassificationInput(facts, knowledge)
   }
   async function isEligible(input: JobClassificationInput): Promise<boolean> {

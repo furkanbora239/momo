@@ -2,6 +2,76 @@
   "version": 1,
   "models": [
     {
+      "canonical": "openai/gpt-6-luna",
+      "aliases": ["gpt-6-luna"],
+      "summary": "OpenAI positions GPT-6 Luna for focused, high-volume tasks.",
+      "strengths": [
+        "Supports text and image input, text output, and structured outputs.",
+        "Supports web search and file search through the OpenAI Responses API."
+      ],
+      "limitations": [
+        "Chat Completions supports function calling only with reasoning effort set to none; use Responses for built-in tools.",
+        "The model page documents search tool access, not research or citation quality."
+      ],
+      "sources": ["https://developers.openai.com/api/docs/models/gpt-6-luna"],
+      "researchedAt": "2026-11-28T19:51:00Z"
+    },
+    {
+      "canonical": "openai/gpt-6.1-terra",
+      "aliases": ["gpt-6.1-terra"],
+      "summary": "OpenAI positions GPT-6.1 Terra for visual reasoning, computer use, and clear writing.",
+      "strengths": [
+        "OpenAI suggests interpreting technical drawings, matching product photos to catalog entries, and acting on application screens.",
+        "OpenAI suggests drafting and revising text and reports visual reasoning and desktop-use evaluations on MMMU-Pro and OSWorld 2.1."
+      ],
+      "limitations": [
+        "Accepts text and images and returns text; audio and video are unsupported. Tool calling requires the Responses API.",
+        "Visual reasoning and web search support do not establish general research or citation quality."
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+        "https://openai.com/index/introducing-gpt-6-1-terra/"
+      ],
+      "researchedAt": "2026-11-28T19:51:00Z"
+    },
+    {
+      "canonical": "openai/gpt-6.2-sol",
+      "aliases": ["gpt-6.2-sol"],
+      "summary": "OpenAI positions GPT-6.2 Sol for everyday coding, writing, and multi-step agent work.",
+      "strengths": [
+        "OpenAI suggests reviewing a pull request, revising code from feedback, or turning meeting notes into a project brief.",
+        "Supports web search, computer use, and beta subagent delegation through the OpenAI Responses API."
+      ],
+      "limitations": [
+        "Reasoning effort none is rejected. The model accepts text and images and returns text; audio and video are unsupported.",
+        "Tool support and multi-step examples do not establish research or citation quality."
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+        "https://developers.openai.com/codex/whats-new/gpt-62-astra-sol"
+      ],
+      "researchedAt": "2026-11-28T19:51:00Z"
+    },
+    {
+      "canonical": "openai/gpt-6.2-astra",
+      "aliases": ["gpt-6.2-astra"],
+      "summary": "OpenAI positions GPT-6.2 Astra for complex reasoning and coding projects.",
+      "strengths": [
+        "OpenAI suggests tracing a bug across services, implementing a fix, and testing the affected workflows.",
+        "OpenAI suggests comparing supplied sources and reports evaluation on extracting and applying facts from source documents in legal assignments (Harvey LAB-AA v1.1)."
+      ],
+      "limitations": [
+        "Reasoning effort none is rejected. The model accepts text and images and returns text; audio and video are unsupported.",
+        "Supplied-document examples and domain-specific evaluations do not establish open-ended research or citation accuracy."
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+        "https://developers.openai.com/codex/whats-new/gpt-62-astra-sol",
+        "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+      ],
+      "researchedAt": "2026-11-28T19:51:00Z"
+    },
+    {
       "canonical": "xiaomi/mimo-v2.6-flash",
       "aliases": [
         "mimo-v2.6-flash",

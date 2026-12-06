@@ -5,7 +5,7 @@ import type { RoutingStatus } from "../../native-runtime/routing-profile-rpc"
 
 const directory = "/fake/project"
 const status: RoutingStatus = {
-  active: "auto", revision: "", profiles: {},
+  active: "auto", revision: "", profiles: {}, labels: {}, showOnStartup: true,
   legacy: { decision: { kind: "jev" }, pool: { mode: "all", models: [] }, advisors: [], research: { kind: "inherit" } },
   jev: { label: "opencode/jev-1.13-free", available: true },
   providers: [],
@@ -26,7 +26,7 @@ describe("native TUI registration", () => {
     await createV2TuiSetup()(fake.ctx)
     const commands = fake.keymapLayers.flatMap(layer => layer().commands ?? [])
     expect(commands.map(command => command.slash?.name))
-      .toEqual(["mcp-policy", "momo-routing", "pool", "momo-routing-providers", "advisor-pool"])
+      .toEqual(["mcp-policy", "momo-profile", "momo-profile-manage", "momo-routing", "momo-custom-api", "pool", "momo-routing-providers", "advisor-pool"])
     expect(commands.find(command => command.id === "omo.native.providers")?.slash?.aliases).toEqual(["providers"])
     await commands.find(command => command.id === "omo.native.pool")?.run()
     expect(fake.clientRpcCalls).toEqual([{ rpcID: "momo.routing", method: "snapshot", location: { directory }, input: {} }])

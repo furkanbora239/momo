@@ -27,11 +27,14 @@ test("quota expiry is bound to native completion and persists without replay ren
     expect(await health().get({ providerID: "free", id: "nemotron" })).toBeUndefined()
     expect(await health().get({ providerID: "go", id: "beam" })).toBeUndefined()
     time = 1001
-    await health().observe(model, { ...failure, failureID: "shorter", occurredAt: 1001, quota: { ...failure.quota, retryAfterMs: 1 } })
+    await health().observe(model, { ...failure, taskID: "other", failureID: "shorter", occurredAt: 1001, quota: { ...failure.quota, retryAfterMs: 1 } })
     expect((await health().get(model))?.unavailableUntil).toBe(1100)
     time = 1101
     await health().observe(model, failure)
     expect(await health().get(model)).toBeUndefined()
+    expect(await health().observedQuota(model, "other", "session")).toBe(true)
+    expect(await health().observedQuota(model, "task", "session")).toBe(true)
+    expect(await health().observedQuota(model, "task", "unrelated")).toBe(false)
     await health().observe(model, { ...failure, failureID: "delayed" })
     expect(await health().get(model)).toBeUndefined()
     for (const occurredAt of [undefined, NaN, Infinity, -1, 0, time + 1]) {

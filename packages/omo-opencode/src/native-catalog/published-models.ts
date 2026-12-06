@@ -3,12 +3,14 @@ import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import type { NativePublishedModelMetadata } from "../native-routing/types"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { officialOpenAIResponses } from "./official-openai-responses"
+import { modelsDevSource as source, type NativeReferencePrice } from "./reference-prices"
 
 export interface NativePublishedModel extends NativePublishedModelMetadata {
   readonly inputPricePerMillion?: number
   readonly outputPricePerMillion?: number
+  readonly referencePrice?: NativeReferencePrice
 }
-const source = "https://models.dev/api.json"
 const maxBytes = 16 * 1024 * 1024
 const ttl = 24 * 60 * 60 * 1000
 function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value) }
@@ -38,19 +40,32 @@ export function publishedModelEntries(payload: unknown, models: readonly ModelIn
   if (!record(payload)) return result
   for (const model of models) {
     const provider = payload[model.providerID]
-    if (!record(provider) || !record(provider.models)) continue
+    if (!record(provider) || (provider.id !== undefined && provider.id !== model.providerID) || !record(provider.models)) continue
     // Match the transport identity, never a similarly named family or free suffix.
     const entry = provider.models[model.modelID]
-    if (!record(entry) || entry.id !== model.modelID || !matchesTransport(provider, entry, model, providers.find((item) => item.id === model.providerID))) continue
+    if (!record(entry) || entry.id !== model.modelID) continue
+    const runtime = providers.find(item => item.id === model.providerID)
+    const referenceOnly = model.providerID === "openai" && model.package === "@opencode/ai/providers/openai/responses"
+    if (referenceOnly) {
+      if (!officialOpenAIResponses(runtime, model) || provider.id !== "openai" || provider.npm !== "@ai-sdk/openai" ||
+        (provider.api !== undefined && provider.api !== "https://api.openai.com/v1") || entry.provider !== undefined ||
+        (entry.canonical_model_id !== undefined && entry.canonical_model_id !== `openai/${model.id}`)) continue
+    } else if (!matchesTransport(provider, entry, model, runtime)) continue
     const cost = record(entry.cost) ? entry.cost : {}
+    const input = price(cost.input), output = price(cost.output)
     result.set(`${model.providerID}/${model.id}`, {
       source,
+      ...(referenceOnly && typeof entry.canonical_model_id === "string" ? { canonical: entry.canonical_model_id } : {}),
       ...(text(entry.name, 160) ? { name: text(entry.name, 160) } : {}),
       ...(text(entry.description, 1600) ? { description: text(entry.description, 1600) } : {}),
       ...(text(entry.family, 160) ? { family: text(entry.family, 160) } : {}),
       ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
-      ...(price(cost.input) === undefined ? {} : { inputPricePerMillion: price(cost.input) }),
-      ...(price(cost.output) === undefined ? {} : { outputPricePerMillion: price(cost.output) }),
+      ...(!referenceOnly && input !== undefined ? { inputPricePerMillion: input } : {}),
+      ...(!referenceOnly && output !== undefined ? { outputPricePerMillion: output } : {}),
+      ...(referenceOnly && input !== undefined && output !== undefined ? { referencePrice: {
+        kind: "public-api-reference", currency: "USD", source, sourceModel: `openai/${model.modelID}`,
+        inputPerMillion: input, outputPerMillion: output,
+      } } : {}),
     })
   }
   return result
@@ -80,7 +95,7 @@ export function createNativePublishedModelReader(options: {
     if (now() < retryAt) return undefined
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 5000)
     try {
-      const response = await (options.fetchImpl ?? fetch)(source, { signal: controller.signal })
+      const response = await (options.fetchImpl ?? fetch)(source, { signal: controller.signal, credentials: "omit", redirect: "error" })
       if (!response.ok || !response.body) throw new Error(`published model metadata HTTP ${response.status}`)
       const reader = response.body.getReader(), chunks: Uint8Array[] = []
       let size = 0
@@ -108,4 +123,15 @@ export function createNativePublishedModelReader(options: {
     pending ??= load().finally(() => { pending = undefined })
     return publishedModelEntries(await pending, models, providers)
   }
+}
+
+// Locations in one service share the document, never their endpoint-specific matches.
+const readers = new Map<string, ReturnType<typeof createNativePublishedModelReader>>()
+export function sharedPublishedModelReader(cachePath: string) {
+  let reader = readers.get(cachePath)
+  if (!reader) {
+    reader = createNativePublishedModelReader({ cachePath })
+    readers.set(cachePath, reader)
+  }
+  return reader
 }

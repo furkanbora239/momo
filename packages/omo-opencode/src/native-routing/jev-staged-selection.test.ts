@@ -22,7 +22,7 @@ function fixture(preferredRole: string, target: number, lowStage?: string, malfo
         if (question.type !== "choice") throw new Error("expected choice")
         const entries = Object.entries(question.criteria)
         if (entries.length > 255) throw new Error(`Too many choices: ${entries.length}`)
-        let choice = name === "role" ? preferredRole : name === "lane" ? ["planner", "executor", "reviewer"].includes(preferredRole) ? "department" : "direct" : `worker|fixture/model-${target}`
+        let choice = name === "role" ? preferredRole : name === "topology" ? ["planner", "executor", "reviewer"].includes(preferredRole) ? "department" : "direct" : `worker|fixture/model-${target}`
         if (name === "candidate") choice = `${preferredRole}|fixture/model-${target}`
         if (name === "group") choice = entries.find(([, value]) => (JSON.parse(value) as { model: { id: string } }[]).some((item) => item.model.id === `model-${target}`))?.[0] ?? ""
         if (name === malformedStage) choice = "outside-eligible-set"
@@ -82,7 +82,7 @@ describe("Jev choice boundary", () => {
   test("second-stage admission denial preserves first-stage input billing without retry", async () => {
     let guards = 0
     let http = 0
-    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { role: { type: "choice", choice: "worker", confidence: 1, probabilities: { worker: 1 } }, lane: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
+    const backend = createNativeJevBackend({ session: "fixture", getApiKey: () => "fixture", maxAttempts: 5, beforeRequest: () => { guards += 1; if (guards > 1) throw new NativeJevAdmissionError("fixture integration became inactive") }, postJson: async () => { http += 1; return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } } } })
     let failure: unknown
     try { await backend.choose(request(53)) } catch (error) { failure = error }
     if (!(failure instanceof NativeJevRequestError)) throw new Error("Expected native audit error")
@@ -103,7 +103,7 @@ describe("Jev choice boundary", () => {
         if (lost === "transport") throw new Error("fixture response lost after send")
         return { status: 400, body: { error: "fixture missing receipt" } }
       }
-      return { status: 200, body: { answers: { role: { type: "choice", choice: "worker", confidence: 1, probabilities: { worker: 1 } }, lane: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } }
+      return { status: 200, body: { answers: { topology: { type: "choice", choice: "direct", confidence: 1, probabilities: { direct: 1 } } }, usage: { input_tokens: 13, output_tokens: 5 } } }
     } })
     let failure: unknown
     try { await backend.choose(request(53)) } catch (error) { failure = error }
@@ -162,15 +162,15 @@ describe("Jev choice boundary", () => {
     try { await backend.choose(request(256)) } catch (error) { failure = error }
     expect(failure).toBeInstanceOf(NativeJevRequestError)
     if (!(failure instanceof NativeJevRequestError)) throw new Error("expected audited failure")
-    expect(failure.usage?.inputTokens).toBe(200)
-    expect(failure.usage?.costUsd).toBeCloseTo(0.0000084)
+    expect(failure.usage?.inputTokens).toBe(300)
+    expect(failure.usage?.costUsd).toBeCloseTo(0.0000126)
     expect(calls.every((call) => !Object.hasOwn(JSON.parse(call.state), "candidates"))).toBe(true)
   })
 
   for (const stage of ["role", "group"] as const) test(`malformed ${stage} aborts before the next paid stage`, async () => {
     const { backend, calls } = fixture("worker", 255, undefined, stage)
     await expect(backend.choose(request(256))).rejects.toThrow(`malformed Jev ${stage} response`)
-    expect(calls).toHaveLength(stage === "role" ? 1 : 2)
+    expect(calls).toHaveLength(stage === "role" ? 2 : 3)
   })
 })
 

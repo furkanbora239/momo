@@ -1,3 +1,4 @@
+import { isReasoningLevel } from "../native-catalog/reasoning-variants"
 import { isNativeJevBillingBinding } from "./jev-billing-binding"
 import type {
   NativeCandidate,
@@ -17,6 +18,7 @@ function isModelRef(value: unknown): value is NativeModelRef {
 function isModelFacts(value: unknown): value is NativeModelFacts {
   return isObject(value) && typeof value.providerID === "string" && typeof value.id === "string" &&
     typeof value.available === "boolean" &&
+    (value.reasoningVariants === undefined || Array.isArray(value.reasoningVariants) && value.reasoningVariants.every(isReasoningLevel)) &&
     (value.inputPricePerMillion === undefined || (typeof value.inputPricePerMillion === "number" && Number.isFinite(value.inputPricePerMillion) && value.inputPricePerMillion >= 0)) &&
     (value.outputPricePerMillion === undefined || (typeof value.outputPricePerMillion === "number" && Number.isFinite(value.outputPricePerMillion) && value.outputPricePerMillion >= 0)) &&
     (value.contextLength === undefined || (Number.isInteger(value.contextLength) && Number(value.contextLength) >= 0)) &&
@@ -40,10 +42,14 @@ function isDecisionRecord(value: Record<string, unknown>): value is Record<strin
     typeof request.input.parentRole !== "string" || typeof request.input.rootSessionID !== "string" ||
     typeof request.input.parentSessionID !== "string" ||
     (request.input.kind !== "task" && request.input.kind !== "consultation") ||
+    (request.input.excludedAdvisors !== undefined && (request.input.kind !== "consultation" || !Array.isArray(request.input.excludedAdvisors) || !request.input.excludedAdvisors.every(isModelRef))) ||
     !Array.isArray(request.allowedRoles) || !request.allowedRoles.every((role) => typeof role === "string") ||
     !Array.isArray(request.candidates) || !request.candidates.every(isCandidate) ||
     !Array.isArray(request.knowledge) || !Array.isArray(request.outcomes) || typeof request.instructions !== "string") return false
   if (value.jevCallId !== undefined && (typeof value.jevCallId !== "string" || !value.jevCallId.length)) return false
+  if (value.workerReplacementScope !== undefined && value.workerReplacementScope !== "model" && value.workerReplacementScope !== "provider" && value.workerReplacementScope !== "retry_original") return false
+  if (value.workerPriceCeilingUsd !== undefined && (!isObject(value.workerPriceCeilingUsd) ||
+    [value.workerPriceCeilingUsd.input, value.workerPriceCeilingUsd.output].some(rate => typeof rate !== "number" || !Number.isFinite(rate) || rate < 0))) return false
   if (value.jevAttempted !== undefined && typeof value.jevAttempted !== "boolean") return false
   if (value.decisionModel !== undefined && !isModelRef(value.decisionModel)) return false
   if (value.decisionRationale !== undefined && typeof value.decisionRationale !== "string") return false
@@ -51,13 +57,14 @@ function isDecisionRecord(value: Record<string, unknown>): value is Record<strin
   if (value.selected !== undefined) {
     const selected = value.selected
     if (!isObject(selected) || typeof selected.role !== "string" || !isModelRef(selected.model) ||
-      !["jev", "chat", "caller", "runtime"].includes(String(selected.by)) ||
+      !["jev", "openai-decisions", "chat", "caller", "runtime"].includes(String(selected.by)) ||
+      (selected.variant !== undefined && (!isReasoningLevel(selected.variant) || selected.by !== "openai-decisions")) ||
       (selected.taskId !== undefined && typeof selected.taskId !== "string") ||
       (selected.sessionId !== undefined && typeof selected.sessionId !== "string")) return false
   }
   if (!Array.isArray(value.candidateSnapshots) || !value.candidateSnapshots.every((snapshot) => isObject(snapshot) &&
     typeof snapshot.capturedAt === "string" && Number.isFinite(Date.parse(snapshot.capturedAt)) &&
-    ["initial", "post-jev-revalidation", "selection-revalidation"].includes(String(snapshot.source)) &&
+    ["initial", "post-jev-revalidation", "post-openai-decisions-revalidation", "selection-revalidation"].includes(String(snapshot.source)) &&
     Array.isArray(snapshot.candidates) && snapshot.candidates.every(isCandidate))) return false
   if (value.choiceCandidates !== undefined && (!Array.isArray(value.choiceCandidates) || !value.choiceCandidates.every(isCandidate))) return false
   if (value.jevFailure !== undefined && (!isObject(value.jevFailure) || typeof value.jevFailure.message !== "string")) return false
@@ -81,7 +88,7 @@ export function parseNativeLedgerRecord(value: unknown): NativeLedgerRecord | un
   if (value.type === "jev_call") {
     const usage = value.usage
     return (value.billingBinding === undefined || isNativeJevBillingBinding(value.billingBinding)) && typeof value.callId === "string" && value.callId.length > 0 &&
-      (value.purpose === "routing" || value.purpose === "classification") && typeof value.inputDigest === "string" && /^[a-f0-9]{64}$/.test(value.inputDigest) &&
+      (value.purpose === "routing" || value.purpose === "classification" || value.purpose === "effort") && typeof value.inputDigest === "string" && /^[a-f0-9]{64}$/.test(value.inputDigest) &&
       typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt)) && ["pending", "complete", "not_sent"].includes(String(value.status)) &&
       (usage === undefined || isObject(usage) && [usage.inputTokens, usage.outputTokens, usage.costUsd].every(amount => amount === undefined || typeof amount === "number" && Number.isFinite(amount) && amount >= 0)) &&
       (value.status !== "not_sent" || usage === undefined) ? value as unknown as NativeLedgerRecord : undefined

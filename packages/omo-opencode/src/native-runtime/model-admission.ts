@@ -24,26 +24,32 @@ export function createNativeModelAdmission(input: {
     return input.managerPublicModelID ? [...models, { providerID: input.managerProviderID, id: input.managerPublicModelID }] : models
   }
 
-  async function assertManagerProvider(): Promise<ReadonlySet<string>> {
+  async function assertManagerProvider(providerID = input.managerProviderID, dedicatedDecisions = false): Promise<ReadonlySet<string>> {
     const current = await connectedNativeProviders({ context: input.context, toggles: controls.readProviderToggles, health: health.readProviderHealth, now: Date.now, publicModels: publicModels() })
-    if (!current.providers.some((provider) => provider.id === input.managerProviderID)) {
-      input.reject(`Jev provider ${input.managerProviderID} is unavailable: ${current.unavailable[input.managerProviderID]?.reason ?? "not registered"}`)
+    if (!current.providers.some((provider) => provider.id === providerID)) {
+      // A dedicated Decisions credential connects only the manager, not OpenAI workers.
+      const block = current.unavailable[providerID]
+      if (dedicatedDecisions && providerID === "openai" && block?.reason === "no active OpenCode integration connection" && block.until === undefined) {
+        return new Set(current.providers.map(p => p.id))
+      }
+      const label = providerID === input.managerProviderID ? "Jev" : "Decision"
+      input.reject(`${label} provider ${providerID} is unavailable: ${current.unavailable[providerID]?.reason ?? "not registered"}`)
     }
     return new Set(current.providers.map((provider) => provider.id))
   }
 
-  async function beforeRoutingRequest(request: NativeJevRequest): Promise<void> {
+  async function beforeRoutingRequest(request: NativeJevRequest, providerID = input.managerProviderID, dedicatedDecisions = false): Promise<void> {
     const current = await input.catalog.catalog.listAvailable()
     const allowed = new Set(current.filter((model) => model.available).map((model) => `${model.providerID}/${model.id}`))
     // The manager is a separate provider from the worker pool. Check it last,
     // after any asynchronous catalog reconciliation, for every HTTP attempt.
-    const providers = await assertManagerProvider()
+    const providers = await assertManagerProvider(providerID, dedicatedDecisions)
     const pool = readPool()
     for (const candidate of request.candidates) {
       if (!allowed.has(`${candidate.model.providerID}/${candidate.model.id}`) || !providers.has(candidate.model.providerID)
         || !isModelAllowed(pool, candidate.model.providerID, candidate.model.id)
         || !input.catalog.pool.isAllowed(candidate.model)
-        || (candidate.role === "advisor" && !input.catalog.pool.isConsultationAllowed(candidate.model))) input.reject("Native catalog eligibility changed before the Jev request")
+        || (candidate.role === "advisor" && !input.catalog.pool.isConsultationAllowed(candidate.model))) input.reject("Native catalog eligibility changed before the decision request")
     }
   }
 

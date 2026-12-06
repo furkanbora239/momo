@@ -27,15 +27,21 @@ export interface NativeRouteInput {
   readonly rootSessionID: string
   readonly parentSessionID: string
   readonly kind: NativeTaskKind
+  /** Explicit caller topology for a root task; routing still enforces role permissions. */
+  readonly topology?: "direct" | "department"
   /** Trusted internal role constraint, intersected with the caller's routing policy. */
   readonly sourceDecisionID?: string
+  /** Internal revision source task identity, checked against the recorded dispatch. */
+  readonly revisionOfTaskID?: string
   readonly requiredRole?: NativeRole
+  readonly excludedAdvisors?: readonly NativeModelRef[]
   readonly requiredContextLength?: number
   readonly requiredCapabilities?: readonly string[]
 }
 
 export interface NativePublishedModelMetadata {
   readonly source: string
+  readonly canonical?: string
   readonly name?: string
   readonly description?: string
   readonly family?: string
@@ -43,11 +49,14 @@ export interface NativePublishedModelMetadata {
 }
 
 export interface NativeModelFacts extends NativeModelRef {
+  readonly reasoningVariants?: readonly string[]
   readonly type?: string
   readonly displayName?: string
   readonly family?: string
   readonly canonical?: string
   readonly published?: NativePublishedModelMetadata
+  readonly referencePrice?: import("../native-catalog/reference-prices").NativeReferencePrice
+  readonly referencePriceUnknownReason?: string
   readonly available: boolean
   readonly priceSource?: "models.dev" | "opencode.model.list" | "provider" | "configuration" | "unknown"
   readonly priceCurrency?: "USD" | "unknown"
@@ -55,6 +64,8 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly inputPricePerMillion?: number
   readonly outputPricePerMillion?: number
   readonly contextLength?: number
+  readonly maxInputTokens?: number
+  readonly maxOutputTokens?: number
   readonly toolCall?: boolean
   readonly inputModalities?: readonly string[]
   readonly outputModalities?: readonly string[]
@@ -109,10 +120,13 @@ export interface NativeCandidate {
 }
 
 export interface NativeRouteSelected {
+  readonly variant?: string
   readonly kind: "selected"
   readonly decisionId: string
   readonly role: NativeRole
   readonly model: NativeModelRef
+  readonly topology?: "direct" | "department"
+  readonly rationale?: string
 }
 
 export interface NativeRouteAwaitingSelection {
@@ -120,6 +134,8 @@ export interface NativeRouteAwaitingSelection {
   readonly decisionId: string
   readonly reason: string
   readonly candidates: readonly NativeCandidate[]
+  readonly topology?: "direct" | "department"
+  readonly rationale?: string
 }
 
 export interface NativeRouteUnavailable {
@@ -151,6 +167,7 @@ export interface NativeJevAnswer {
   readonly rationale?: string
   readonly lane?: "direct" | "department"
   readonly laneConfidence?: number
+  readonly topologyRationale?: string
   readonly source?: unknown
   readonly usage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly costUsd?: number }
 }
@@ -164,6 +181,7 @@ export interface NativeJev {
   readonly billingBinding?: NativeJevBillingBinding
   /** Catalog warmup runs before the routing paid-call queue is acquired. */
   prepare?(request: NativeJevRequest): Promise<void> | void
+  chooseEffort?(request: NativeJevRequest, selected: NativeCandidate, threshold: number, audit: NativeJevCallAudit): Promise<string | undefined>
   choose(request: NativeJevRequest, audit?: NativeJevCallAudit): Promise<NativeJevAnswer>
 }
 
@@ -176,7 +194,7 @@ export interface NativeJevCallRecord {
   readonly version: 1
   readonly type: "jev_call"
   readonly callId: string
-  readonly purpose: "routing" | "classification"
+  readonly purpose: "routing" | "classification" | "effort"
   readonly inputDigest: string
   readonly billingBinding?: NativeJevBillingBinding
   readonly createdAt: string
@@ -220,7 +238,7 @@ export interface NativeDecisionRecord {
   readonly request: NativeJevRequest
   readonly candidateSnapshots: readonly {
     readonly capturedAt: string
-    readonly source: "initial" | "post-jev-revalidation" | "selection-revalidation"
+    readonly source: "initial" | "post-jev-revalidation" | "post-openai-decisions-revalidation" | "selection-revalidation"
     readonly candidates: readonly NativeCandidate[]
   }[]
   /** Provider-reported billing captured independently of semantic answer validity. */
@@ -232,11 +250,14 @@ export interface NativeDecisionRecord {
   readonly decisionModel?: NativeModelRef
   readonly decisionRationale?: string
   readonly probabilities?: Readonly<Record<string, number>>
-  readonly selected?: { readonly role: NativeRole; readonly model: NativeModelRef; readonly by: "jev" | "chat" | "caller" | "runtime"; readonly taskId?: string; readonly sessionId?: string }
+  readonly selected?: { readonly variant?: string; readonly role: NativeRole; readonly model: NativeModelRef; readonly by: "jev" | "openai-decisions" | "chat" | "caller" | "runtime"; readonly taskId?: string; readonly sessionId?: string }
+  readonly workerPriceCeilingUsd?: { readonly input: number; readonly output: number }
+  readonly workerReplacementScope?: "model" | "provider" | "retry_original"
   readonly outcome?: NativeOutcomeFact
   readonly status: "awaiting_selection" | "selected" | "completed" | "unavailable"
   readonly choiceCandidates?: readonly NativeCandidate[]
   readonly reason?: string
+  readonly topologyDecision?: { readonly lane: "direct" | "department"; readonly source: "caller" | "jev" | "chat" | "openai-decisions"; readonly confidence?: number; readonly rationale?: string }
 }
 
 export interface NativeBreakerRecord {
@@ -268,12 +289,13 @@ export interface NativeRouterConfig {
 export interface NativeRouterDeps {
   readonly decision?: {
     current(): NativeDecisionPolicy | undefined
-    choose(model: NativeModelRef, request: NativeJevRequest): Promise<{ candidate: NativeCandidate; rationale?: string } | undefined>
+    choose(model: NativeModelRef, request: NativeJevRequest): Promise<{ candidate?: NativeCandidate; rationale?: string; topology?: "direct" | "department"; topologyConfidence?: number; topologyRationale?: string } | undefined>
   }
   /** Runtime-only proof of an owned discovery root; never accepted from tool arguments. */
   readonly authorizeCatalogResearch?: (input: NativeRouteInput) => Promise<boolean>
   readonly accountant?: import("./jev-accountant").NativeJevAccountant
   readonly jev: NativeJev
+  readonly openAIDecisions?: NativeJev
   readonly catalog: NativeCatalog
   readonly pool: NativePool
   readonly knowledge: NativeKnowledge
@@ -285,5 +307,6 @@ export interface NativeRouterDeps {
 
 export type NativeDecisionPolicy =
   | { readonly kind: "manual" }
+  | { readonly kind: "openai-decisions" }
   | { readonly kind: "jev"; readonly fallback?: NativeModelRef }
   | { readonly kind: "chat"; readonly model: NativeModelRef; readonly fallback?: NativeModelRef }

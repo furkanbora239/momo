@@ -1,6 +1,8 @@
 import type { ModelInfo } from "@opencode/client"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts } from "./types"
 
+import { selectableReasoningVariants } from "./reasoning-variants"
+
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 }
@@ -26,12 +28,16 @@ export function nativeModelFacts(
     ? { input: publishedPrice.inputPerMillion, output: publishedPrice.outputPerMillion }
     : costFor(model, provenanceVerified)
   const contextLength = liveContext ?? finiteNumber(model.limit.context)
+  const maxInputTokens = finiteNumber(model.limit.input)
+  const maxOutputTokens = finiteNumber(model.limit.output)
+  const reasoningVariants = selectableReasoningVariants(model.variants)
   const capabilities = [
     ...(model.capabilities.input.includes("image") ? ["vision"] : []),
     ...(model.capabilities.input.includes("audio") ? ["audio"] : []),
     ...(model.capabilities.input.includes("video") ? ["video"] : []),
   ]
   return {
+    ...(reasoningVariants.length ? { reasoningVariants } : {}),
     providerID: model.providerID,
     id: model.id,
     ...("type" in model && typeof model.type === "string" ? { type: model.type } : {}),
@@ -45,6 +51,8 @@ export function nativeModelFacts(
     ...(cost.input === undefined ? {} : { inputPricePerMillion: cost.input }),
     ...(cost.output === undefined ? {} : { outputPricePerMillion: cost.output }),
     ...(contextLength === undefined ? {} : { contextLength }),
+    ...(maxInputTokens === undefined ? {} : { maxInputTokens }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     toolCall: model.capabilities.tools,
     inputModalities: [...new Set(model.capabilities.input)].sort(),
     outputModalities: [...new Set(model.capabilities.output)].sort(),

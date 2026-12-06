@@ -1,19 +1,18 @@
 import { describe, expect, it } from "bun:test"
 import type { FormDetail, SessionInfo, SessionMessageInfo } from "@opencode/client"
-import type { NativeTask, NativeTaskRepository } from "../native-task/types"
+import type { NativeTask, NativeTaskQuestion, NativeTaskRepository } from "../native-task/types"
 import { taskDetail } from "./task-tool-output"
 import { deliveryMessageID } from "./delivery-message-id"
 import { createNativeSessionRuntime } from "./session-runtime"
 import type { NativeV2Client } from "./v2-service-client"
 
-function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>) {
+function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>, onQuestion?: (question: NativeTaskQuestion) => void) {
   const sessions = new Map<string, SessionInfo>()
   const forms = new Map<string, FormDetail>()
   const inbox = new Map<string, { id: string; sessionID: string; delivery: string }>()
   const calls: Array<{ name: string; input: unknown }> = []
   let promptResponse: Promise<unknown> = Promise.resolve({})
   let afterInboxUpdate: (() => Promise<void>) | undefined
-  let beforeFormCreate: (() => Promise<void>) | undefined
   let activeSessions: Record<string, { type: "running" }> = {}
   let contextMessages: SessionMessageInfo[] = []
   let messageError: Error | undefined
@@ -52,7 +51,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>) {
     role: task.role,
     model: task.model,
   }
-  sessions.set("ses_root", makeSession({ id: "ses_root", agent: "orchestrator" }))
+  sessions.set("ses_root", makeSession({ id: "ses_root", agent: "orchestrator", model: { providerID: "momo-qa", id: "root-model" } }))
   sessions.set("ses_child", makeSession({ id: "ses_child", agent: "momo-worker", parentID: "ses_root", metadata: { momoNativeTask: childMetadata } }))
 
   const client = {
@@ -65,7 +64,7 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>) {
       create: async (input: unknown) => {
         calls.push({ name: "create", input })
         const params = input as Record<string, unknown>
-        const created = makeSession({ id: String(params.id), agent: String(params.agent), parentID: String(params.parentID), metadata: params.metadata as Record<string, unknown>, model: params.model as { providerID: string; id: string } })
+        const created = makeSession({ id: String(params.id), agent: String(params.agent), parentID: typeof params.parentID === "string" ? params.parentID : undefined, metadata: params.metadata as Record<string, unknown>, model: params.model as { providerID: string; id: string } })
         sessions.set(created.id, created)
         return created
       },
@@ -94,7 +93,6 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>) {
         list: async ({ sessionID }: { sessionID: string }) => [...forms.values()].filter((form) => form.sessionID === sessionID),
         create: async (input: unknown) => {
           calls.push({ name: "form.create", input })
-          await beforeFormCreate?.()
           const params = input as Record<string, unknown>
           const form = makeForm(String(params.id), String(params.sessionID), String(params.title), params.metadata as Record<string, unknown> | undefined)
           forms.set(`${form.sessionID}:${form.id}`, form)
@@ -121,14 +119,19 @@ function harness(beforeModelRequest?: (session: SessionInfo) => Promise<void>) {
       client,
       repository,
       resolveOwnedRole: (session) => session.agent === "orchestrator" ? "orchestrator" : session.agent === "worker" || session.agent === "momo-worker" ? "worker" : undefined,
-      resolveOwnedAgentID: (role) => role === "worker" ? "momo-worker" : "momo-orchestrator",
+      resolveOwnedAgentID: (role) => `momo-${role}`,
       verifySessionOwner: async () => undefined,
       beforeModelRequest,
+      onEvent: async (event) => {
+        if (event.type !== "question.asked") return
+        task.state = "waiting_question"
+        task.question = event.question
+        onQuestion?.(event.question)
+      },
       onParentAnswer: async (taskID, questionID, answer, replyingSessionID) => { calls.push({ name: "parent.answer", input: { taskID, questionID, answer, replyingSessionID } }) },
     }),
     setAfterInboxUpdate: (action: (() => Promise<void>) | undefined) => { afterInboxUpdate = action },
     setPromptResponse: (response: Promise<unknown>) => { promptResponse = response },
-    setBeforeFormCreate: (action: (() => Promise<void>) | undefined) => { beforeFormCreate = action },
     setActive: (value: Record<string, { type: "running" }>) => { activeSessions = value },
     setContext: (value: SessionMessageInfo[]) => { contextMessages = value },
     setMessageError: (error: Error) => { messageError = error },
@@ -156,6 +159,16 @@ function makeForm(id: string, sessionID: string, title: string, metadata?: Recor
 }
 
 describe("native V2 session runtime", () => {
+  it("keeps headless ownership without a physical parent that OpenCode could wake", async () => {
+    const h = harness()
+    h.task.maintenance = true
+    const args = { taskID: h.task.id, rootSessionID: "ses_root", parentSessionID: "ses_root", role: "catalog-researcher" as const, model: h.task.model! }
+    const created = await h.runtime.createSession(args)
+    expect(await h.runtime.createSession(args)).toEqual(created)
+    const session = h.calls.find(call => call.name === "create")?.input
+    expect(session).not.toHaveProperty("parentID")
+    expect(session).toMatchObject({ metadata: { momoNativeTask: { parentSessionID: "ses_root", role: "catalog-researcher" } } })
+  })
   it("rejects unavailable provider admission before any native generation or form reply", async () => {
     const h = harness(async () => { throw new Error("provider disabled") })
     const task = await h.repository.get("ntask_9f1bb0c3-2d9f-4b64-9ab5-73e92710fdc1")
@@ -172,7 +185,7 @@ describe("native V2 session runtime", () => {
   it("persists deterministic child identity and rejects an unowned caller", async () => {
     const h = harness()
     const root = await h.runtime.resolveCaller("ses_root")
-    expect(root).toEqual({ role: "orchestrator", rootSessionID: "ses_root" })
+    expect(root).toEqual({ role: "orchestrator", rootSessionID: "ses_root", model: { providerID: "momo-qa", id: "root-model" } })
     const child = await h.runtime.resolveCaller("ses_child")
     expect(child).toEqual({ role: "worker", rootSessionID: "ses_root" })
     await expect(h.runtime.resolveCaller("ses_unowned")).rejects.toThrow("Session not found")
@@ -182,6 +195,7 @@ describe("native V2 session runtime", () => {
       rootSessionID: "ses_root",
       parentSessionID: "ses_root",
       role: "worker",
+      variant: "high",
       model: { providerID: "momo-qa", id: "momo-qa-model" },
     })
     expect(created.sessionID).toMatch(/^ses_[a-f0-9]{26}$/)
@@ -190,10 +204,22 @@ describe("native V2 session runtime", () => {
       id: created.sessionID,
       parentID: "ses_root",
       agent: "momo-worker",
-      model: { providerID: "momo-qa", id: "momo-qa-model" },
+      model: { providerID: "momo-qa", id: "momo-qa-model", variant: "high" },
       location: { directory: "/workspace" },
     })
     expect((args.metadata as Record<string, unknown>).momoNativeTask).toMatchObject({ taskID: h.task.id, rootSessionID: "ses_root", role: "worker" })
+  })
+
+  it("anchors a root objective to the latest genuine user turn, ignoring synthetic wakes", async () => {
+    const h = harness()
+    h.setContext([
+      { id: "first", type: "user", time: { created: 1 }, text: "Earlier task" },
+      { id: "wake", type: "synthetic", time: { created: 2 }, text: "Child finished", metadata: { momoNativeDelivery: { taskID: h.task.id } } },
+      { id: "current", type: "user", time: { created: 3 }, text: "Build the full study" },
+      { id: "question", type: "synthetic", time: { created: 4 }, text: "Answer this child" },
+    ])
+    expect(await h.runtime.currentUserTurn("ses_root")).toEqual({ id: "current", text: "Build the full study" })
+    expect(await h.runtime.currentUserTurn("ses_child")).toBeUndefined()
   })
 
   it("admits deterministic root results for steering and launches task prompts without waiting for generation", async () => {
@@ -212,6 +238,50 @@ describe("native V2 session runtime", () => {
     release?.()
   })
 
+  it("uses the delivered native child result without waking the root a second time", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "delivered" })
+    expect(h.calls.filter((call) => ["synthetic", "inbox.update"].includes(call.name))).toHaveLength(0)
+  })
+
+  it("keeps root notification when a native result belongs to another child", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "other-host-result", type: "synthetic", time: { created: 2 }, metadata: { source: "subagent", childID: "ses_other", state: "completed" }, text: '<background-result kind="subagent" sessionID="ses_other" state="completed" description="momo task other">\ndone\n</background-result>' }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
+  it("keeps root notification for a synthetic lookalike without host child ownership", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "done"
+    h.setContext([{ id: "lookalike", type: "synthetic", time: { created: 2 }, metadata: { source: "other", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\ndone\n</background-result>` }])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
+  it("keeps root notification for a host marker with stale body or an earlier attempt", async () => {
+    const h = harness()
+    h.task.state = "succeeded"
+    h.task.result = "current result"
+    const marker = (body: string) => ({ id: "host-result", type: "synthetic" as const, time: { created: 2 }, metadata: { source: "subagent", childID: h.task.sessionID, state: "completed" }, text: `<background-result kind="subagent" sessionID="${h.task.sessionID}" state="completed" description="momo task ${h.task.id}">\n${body}\n</background-result>` })
+    h.setContext([marker("old result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+
+    h.inbox.clear()
+    h.calls.length = 0
+    h.task.attempts = 2
+    h.setContext([marker("current result")])
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "current result" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+  })
+
   it("retries a queued root result with one steer operation and preserves its identity", async () => {
     let admissions = 0
     const h = harness(async () => { admissions += 1 })
@@ -225,6 +295,17 @@ describe("native V2 session runtime", () => {
     ])
     expect(admissions).toBe(1)
     expect(h.inbox.get(messageID)?.delivery).toBe("steer")
+  })
+
+  it("does not steer an already admitted root result again", async () => {
+    let admissions = 0
+    const h = harness(async () => { admissions += 1 })
+    const messageID = deliveryMessageID(h.task.id)
+    h.inbox.set(messageID, { id: messageID, sessionID: "ses_root", delivery: "steer" })
+
+    expect(await h.runtime.deliver({ parentSessionID: "ses_root", taskID: h.task.id, result: "done" })).toEqual({ status: "admitted" })
+    expect(h.calls.filter(call => ["inbox.update", "synthetic"].includes(call.name))).toHaveLength(0)
+    expect(admissions).toBe(0)
   })
 
   it("does not wake again after a consumed steer loses its response", async () => {
@@ -285,10 +366,19 @@ describe("native V2 session runtime", () => {
     expect(await h.runtime.inspectDelivery!({ parentSessionID: "ses_root", messageID: h.runtime.childrenWakeMessageID!("department", "same-children") })).toBe("admitted")
   })
 
+  it("does not wake a department twice when its aggregate child notice is admitted", async () => {
+    const h = harness()
+    const messageID = h.runtime.childrenWakeMessageID!("department", "same-children")
+    h.inbox.set(messageID, { id: messageID, sessionID: "ses_root", delivery: "steer" })
+
+    expect(await h.runtime.continueParent({ sessionID: "ses_root", taskID: "department", message: "children ready", wakeID: "same-children", childTaskIDs: [h.task.id] })).toEqual({ status: "admitted" })
+    expect(h.calls.filter(call => ["inbox.cancel", "synthetic"].includes(call.name))).toHaveLength(0)
+  })
+
   it("retracts a resolved question notification and ignores a late forwarded answer", async () => {
     const h = harness()
     await h.runtime.ask({ parentSessionID: "ses_root", taskID: h.task.id, question: h.task.question! })
-    const forwarded = [...h.forms.values()][0]
+    const forwarded = makeForm("legacy-forwarded", "ses_root", "Question", { momoNativeFormKind: "question", momoNativeTaskID: h.task.id, momoNativeQuestionID: h.task.question!.id })
     expect(h.inbox.size).toBe(1)
     h.task.answer = "accepted"
     h.task.state = "queued"
@@ -300,58 +390,52 @@ describe("native V2 session runtime", () => {
     expect(h.task.answer).toBe("accepted")
   })
 
-  it("creates a managed parent form without bypassing the task scheduler through a synthetic wake", async () => {
+  it("lets the scheduler wake managed parents without forms or synthetic bypass", async () => {
     const h = harness()
     h.task.parentTaskID = "department"
     await h.runtime.ask({ parentSessionID: "ses_root", taskID: h.task.id, question: h.task.question! })
-    expect(h.calls.filter((call) => call.name === "form.create")).toHaveLength(1)
+    expect(h.calls.filter((call) => call.name === "form.create")).toHaveLength(0)
     expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(0)
   })
 
-  it("creates field-keyed native forms and routes root escalation answers back to the child form", async () => {
+  it("notifies the root model about a direct or escalated question without creating a form", async () => {
     const h = harness()
     await h.runtime.ask({ parentSessionID: "ses_root", taskID: h.task.id, question: h.task.question! })
-    const created = h.calls.find((call) => call.name === "form.create")?.input as Record<string, unknown>
-    expect(created).toMatchObject({ sessionID: "ses_root", title: "Which project?", fields: [{ key: "projectName", type: "string" }] })
-    const metadata = created.metadata as Record<string, unknown>
-    expect(metadata).toMatchObject({ momoNativeFormKind: "question", momoNativeTaskID: h.task.id, momoNativeQuestionID: "form_child" })
-    const notification = h.calls.filter((call) => call.name === "synthetic").at(-1)?.input as Record<string, unknown>
-    expect(notification).toMatchObject({ sessionID: "ses_root", resume: true, delivery: "steer", metadata: { momoNativeQuestionNotification: { taskID: h.task.id, questionID: "form_child" } } })
-
-    h.forms.set("ses_child:form_child", makeForm("form_child", "ses_child", "Which project?", { momoNativeFormKind: "question" }))
+    expect(h.calls.find((call) => call.name === "synthetic")?.input).toMatchObject({
+      sessionID: "ses_root", resume: true, delivery: "steer",
+      metadata: { momoNativeQuestionNotification: { taskID: h.task.id, questionID: h.task.question!.id } },
+    })
     h.task.questionEscalated = true
     await h.runtime.escalateQuestion({ rootSessionID: "ses_root", taskID: h.task.id, question: h.task.question! })
-    const escalation = [...h.calls].reverse().find((call) => call.name === "form.create")?.input as Record<string, unknown>
-    const escalationID = String(escalation.id)
-    await h.runtime.answer({ sessionID: "ses_child", questionID: "form_child", answer: "momo" })
-    expect(h.calls.find((call) => call.name === "form.reply")?.input).toMatchObject({
-      sessionID: "ses_child", formID: "form_child", answer: { projectName: "momo" },
-    })
-    expect(h.calls.filter((call) => call.name === "form.cancel")).toHaveLength(2)
-    const escalationMetadata = escalation.metadata as Record<string, unknown>
-    h.forms.set(`ses_root:${escalationID}`, makeForm(escalationID, "ses_root", "Which project?", escalationMetadata))
-    expect(await h.runtime.onFormEvent({ id: "form-replied-1", created: 1, type: "form.replied", data: { id: escalationID, sessionID: "ses_root", answer: { projectName: "root-answer" } } })).toBe(true)
-    expect(h.calls.at(-1)).toMatchObject({
-      name: "parent.answer",
-      input: { taskID: h.task.id, questionID: "form_child", answer: { projectName: "root-answer" }, replyingSessionID: "ses_root" },
-    })
+    expect(h.calls.filter((call) => call.name === "synthetic")).toHaveLength(1)
+    expect(h.calls.filter((call) => call.name === "form.create")).toHaveLength(0)
   })
 
-  it("closes a forwarded question form if the parent answers while form creation is in flight", async () => {
+  it("delivers a recovered parent answer exactly once into the same worker session", async () => {
     const h = harness()
-    let releaseCreate: (() => void) | undefined
-    h.setBeforeFormCreate(() => new Promise<void>((resolve) => { releaseCreate = resolve }))
-    const pendingAsk = h.runtime.ask({ parentSessionID: "ses_root", taskID: h.task.id, question: h.task.question! })
-    for (let attempt = 0; attempt < 8 && releaseCreate === undefined; attempt += 1) await Promise.resolve()
-    expect(releaseCreate).toBeDefined()
-    h.task.answer = "parent answered"
-    h.task.state = "queued"
-    releaseCreate?.()
-    await pendingAsk
+    h.task.question = { id: "parent-question", prompt: "Which project?", transport: "parent" }
+    const args = { sessionID: "ses_child", questionID: "parent-question", answer: "momo" }
+    await h.runtime.answer(args)
+    await h.runtime.answer(args)
+    expect(h.calls.filter((call) => call.name === "synthetic").map(call => call.input)).toMatchObject([
+      { sessionID: "ses_child", resume: true, delivery: "steer" },
+    ])
+    expect(h.calls.filter((call) => call.name === "form.reply")).toHaveLength(0)
+  })
 
-    expect(h.calls.some((call) => call.name === "synthetic")).toBe(false)
-    expect(h.calls.filter((call) => call.name === "form.cancel")).toHaveLength(1)
-    expect(h.forms.size).toBe(0)
+  it("resumes the original session if the waiting tool aborts during admission", async () => {
+    const question = Promise.withResolvers<NativeTaskQuestion>()
+    const controller = new AbortController()
+    const h = harness(async () => controller.abort(new Error("service stopped")), question.resolve)
+    h.task.state = "running"
+    const waiting = h.runtime.askParent("ses_child", "Which project?", undefined, controller.signal)
+    const aborted = waiting.then(() => undefined, (error: unknown) => error)
+    const { id } = await question.promise
+    await h.runtime.answer({ sessionID: "ses_child", questionID: id, answer: "momo" })
+    expect(await aborted).toEqual(new Error("service stopped"))
+    expect(h.calls.filter(call => call.name === "synthetic").map(call => call.input)).toMatchObject([
+      { sessionID: "ses_child", resume: true, delivery: "steer" },
+    ])
   })
 
   it("marks forwarded momo forms consumed so parent questions do not re-enter task event mapping", async () => {

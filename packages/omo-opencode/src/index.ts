@@ -5,6 +5,7 @@ import { registerNativePermissions } from "./native-runtime/permission-policy"
 import { nativeAgentPermissions } from "./native-runtime/role-policy"
 import { ownedAgentID } from "./native-runtime/role-policy"
 import { registerNativeTools } from "./native-runtime/task-tools"
+import { registerCustomProviders } from "./native-runtime/custom-providers"
 
 export const omoPlugin = Plugin.define({
   id: "oh-my-openagent",
@@ -22,10 +23,12 @@ export const omoPlugin = Plugin.define({
       if (agents.owned.includes("momo-orchestrator")) editor.default("momo-orchestrator")
     })
     const disposePermissions = await registerNativePermissions(ctx, activeOwnedIDs)
+    const disposeCustomProviders = await registerCustomProviders(ctx)
     const native = await registerNativeTools(ctx, activeOwnedIDs)
     if (agents.conflicts.length > 0) console.warn("momo native agent file conflicts", agents.conflicts)
     return async () => {
       await native.dispose()
+      await disposeCustomProviders()
       await disposePermissions()
       await disposeMcp()
     }

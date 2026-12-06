@@ -1,6 +1,7 @@
 import type { RoutingStatus } from "../../native-runtime/routing-profile-rpc"
 import { createBoxNode, createTextNode } from "../../features/tui-card"
 import { modelIssue, modelLabel, workerReady } from "./routing-model-picker"
+import { jevLabel, jevIssue } from "./jev-display"
 import { loadSolidRuntime } from "./solid-loader"
 import type { V2TuiContext } from "./types"
 
@@ -47,11 +48,11 @@ export function createRoutingStatusPanel(ctx: V2TuiContext) {
             lines.push(createTextNode(solid, content, { ...(fg ? { fg } : {}), wrapMode: "word" }))
           }
           add("Momo routing", themeColor(ctx.theme.primary))
-          add(`Profile  ${current.active}`)
+          add(`Profile  ${current.labels[current.active] ?? current.active}`)
           add(`Main  ${main ? `${main.providerID}/${main.modelID}` : "Select in /models"}`)
-          const label = decision.kind === "manual" ? "Caller selection" : decision.kind === "jev" ? current.jev.label : modelLabel(decision.model)
+          const label = decision.kind === "manual" ? "Caller selection" : decision.kind === "jev" ? jevLabel(current.jev) : decision.kind === "openai-decisions" ? "Retired decision model" : modelLabel(decision.model)
           add(`Decision  ${label}`)
-          const issue = decision.kind === "jev" ? current.jev.reason : decision.kind === "chat" ? modelIssue(current, decision.model) : undefined
+          const issue = decision.kind === "jev" ? jevIssue(current.jev) : decision.kind === "chat" ? modelIssue(current, decision.model) : decision.kind === "openai-decisions" ? "Choose another decision model in /momo-routing." : undefined
           if (issue) add(issue, themeColor(ctx.theme.warning))
           add(`Workers  ${ready} eligible · Advisors  ${active.advisors.length}`)
           const previous = current.lastDecision

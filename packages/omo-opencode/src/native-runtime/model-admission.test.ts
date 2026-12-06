@@ -40,6 +40,19 @@ function fixture() {
 }
 
 describe("native model admission", () => {
+  it("dedicated Decisions does not require or confer OpenAI worker connectivity", async () => {
+    const h = fixture()
+    Object.assign(h.providers[0], { id: "openai", integrationID: "openai" })
+    await expect(h.admission.assertManagerProvider("openai")).rejects.toThrow("no active")
+    expect((await h.admission.assertManagerProvider("openai", true)).has("openai")).toBe(false)
+    await h.admission.beforeRoutingRequest(h.request, "openai", true)
+    h.controls.writeProviderToggles({ version: 1, disabled: ["openai"], updatedAt: "test" })
+    await expect(h.admission.beforeRoutingRequest(h.request, "openai", true)).rejects.toThrow("disabled")
+    h.controls.writeProviderToggles({ version: 1, disabled: [], updatedAt: "test" })
+    const health = createProviderHealthStore(() => resolveNativeCatalogHealthDirectory(h.home))
+    health.markProviderUnavailable("openai", { reason: "no active OpenCode integration connection", statusCode: 401 })
+    await expect(h.admission.assertManagerProvider("openai", true)).rejects.toThrow("unavailable")
+  })
   for (const statusCode of [404, 405]) it(`executes registered children with obsolete discovery health (${statusCode})`, async () => {
     const h = fixture()
     const health = createProviderHealthStore(() => resolveNativeCatalogHealthDirectory(h.home))

@@ -24,7 +24,7 @@ function fixture(options: { jobClass?: string; role?: string; target?: string; i
     const answers = Object.fromEntries(Object.entries(questions).map(([name, question]) => {
       if (question.type !== "choice") throw new Error("expected choice")
       expect(Object.keys(question.criteria).length).toBeLessThanOrEqual(255)
-      let choice = name === "modelAdequacy" ? options.adequacy ?? "adequate" : name === "jobClass" ? options.jobClass ?? "research" : name === "role" ? options.role ?? "research" : name === "lane" ? options.role === "planner" ? "department" : "direct" : `${options.role ?? "research"}|PRIVATE_PROVIDER/${options.target ?? "PRIVATE_MODEL"}`
+      let choice = name === "modelAdequacy" ? options.adequacy ?? "adequate" : name === "jobClass" ? options.jobClass ?? "research" : name === "role" ? options.role ?? "research" : name === "topology" ? options.role === "planner" ? "department" : "direct" : `${options.role ?? "research"}|PRIVATE_PROVIDER/${options.target ?? "PRIVATE_MODEL"}`
       if (name === "group") choice = Object.entries(question.criteria).find(([, value]) => value.includes(`"id":"${options.target}"`))?.[0] ?? ""
       if (name === "modelAdequacy") adequacyCalls++
       if (name === "candidate" && !options.target && !Object.hasOwn(question.criteria, choice)) choice = Object.keys(question.criteria)[0]!
@@ -38,10 +38,63 @@ function fixture(options: { jobClass?: string; role?: string; target?: string; i
 const options: JobClassSelectionOptions = { definitions, readClassMembership: () => [tag("research"), tag("coding")] }
 
 describe("job class before runtime role and model", () => {
+  test("a project objective chooses department ownership before class, role, and model", async () => {
+    const { client, calls } = fixture({ role: "planner", jobClass: "coding" })
+    const original = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    const full = { ...original, input: { ...original.input, prompt: "Build a small application from a product brief, integrate the pieces, review the behavior independently, and improve defects found in review." } }
+    const answer = await selectJobClassModel(client, full, options)
+    expect(answer.lane).toBe("department")
+    expect(answer.role).toBe("planner")
+    expect(Object.keys(calls[0]!.questions)).toEqual(["topology"])
+    expect(Object.keys(calls[1]!.questions)).toEqual(["jobClass"])
+    expect(Object.keys(calls[2]!.questions)).toEqual(["role"])
+    expect(Object.keys(calls[3]!.questions)).toEqual(["candidate"])
+    expect(Object.keys(calls[2]!.questions.role!.type === "choice" ? calls[2]!.questions.role!.criteria : {})).toEqual(["planner"])
+  })
+
+  test("an explicit department request restricts candidates without a topology call", async () => {
+    const { client, calls } = fixture({ role: "planner", jobClass: "coding" })
+    const original = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    const full = { ...original, input: { ...original.input, topology: "department" as const } }
+    const answer = await selectJobClassModel(client, full, options)
+    expect(answer.role).toBe("planner")
+    expect(calls).toHaveLength(3)
+    expect(Object.keys(calls[1]!.questions.role!.type === "choice" ? calls[1]!.questions.role!.criteria : {})).toEqual(["planner"])
+  })
+
+  test("a later low-confidence class retains the automatic department decision", async () => {
+    const { client, calls } = fixture({ role: "planner", low: "jobClass" })
+    const full = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    try {
+      await selectJobClassModel(client, full, options)
+      throw new Error("expected class uncertainty")
+    } catch (error) {
+      expect(error).toBeInstanceOf(JobClassSelectionError)
+      if (!(error instanceof JobClassSelectionError)) throw error
+      expect(error.reason).toBe("low_confidence")
+      expect(error.topologyDecision?.lane).toBe("department")
+      expect(calls.map(call => Object.keys(call.questions)[0])).toEqual(["topology", "jobClass"])
+    }
+  })
+
+  test("a later transport failure retains the automatic department decision", async () => {
+    const { client } = fixture({ role: "planner", reject: 2 })
+    const full = request([candidate("PRIVATE_MODEL", "planner"), candidate("PRIVATE_MODEL", "worker")])
+    try {
+      await selectJobClassModel(client, full, options)
+      throw new Error("expected transport failure")
+    } catch (error) {
+      expect(error).toBeInstanceOf(JobClassSelectionError)
+      if (!(error instanceof JobClassSelectionError)) throw error
+      expect(error.topologyDecision?.lane).toBe("department")
+      expect(error.stages).toHaveLength(2)
+    }
+  })
   test("class and role requests exclude all candidate identities/facts and model stage intersects both", async () => {
     const { client, calls } = fixture()
     const rows = [candidate("PRIVATE_MODEL", "research"), candidate("PRIVATE_MODEL", "worker"), candidate("OTHER_MODEL", "research")]
-    const answer = await selectJobClassModel(client, request(rows), { ...options, readClassMembership: (model) => [tag(model.id === "OTHER_MODEL" ? "coding" : "research")] })
+    const answer = await selectJobClassModel(client, request(rows), { ...options, readClassMembership: (model) =>
+      model.id === "OTHER_MODEL" ? [tag("coding"), tag("research", 1, "unsuitable")] : [tag("research")] })
     expect(answer.jobClass).toBe("research")
     expect(answer.role).toBe("research")
     expect(answer.model.id).toBe("PRIVATE_MODEL")
@@ -87,17 +140,25 @@ describe("job class before runtime role and model", () => {
     expect(calls).toHaveLength(3)
   })
 
-  test("missing, unknown and weak memberships remain explicit pending without any paid request", async () => {
+  test("missing, unknown and weak memberships require affirmative adequacy even with high preference", async () => {
     for (const memberships of [undefined, [tag("research", 1, "unknown")], [tag("research", 0.2)]]) {
       const { client, calls } = fixture()
-      try {
-        await selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research")]), { ...options, readClassMembership: () => memberships })
-        throw new Error("expected pending")
-      } catch (error) {
-        expect(error instanceof JobClassSelectionError && error.reason).toBe("classification_pending")
-      }
-      expect(calls).toHaveLength(0)
+      const answer = await selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research"), candidate("UNSUITABLE", "research")]), {
+        ...options, readClassMembership: model => model.id === "UNSUITABLE" ? [tag("research", 1, "unsuitable")] : memberships,
+      })
+      expect(answer.model.id).toBe("PRIVATE_MODEL")
+      expect(calls.map(call => Object.keys(call.questions)[0])).toEqual(["jobClass", "role", "candidate", "modelAdequacy"])
+      expect(JSON.stringify(calls[2])).not.toContain("UNSUITABLE")
+      expect(JSON.parse(calls[3]!.state).selectedCandidate).toMatchObject({ knowledge: { summary: "PRIVATE_FACTS" }, role: "research" })
     }
+  })
+
+  test("unknown task adequacy cannot dispatch an unconfirmed class member", async () => {
+    const { client, calls } = fixture({ adequacy: "unknown" })
+    await expect(selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research")]), {
+      ...options, readClassMembership: () => [tag("research", 0.3)],
+    })).rejects.toMatchObject({ reason: "low_confidence" })
+    expect(calls).toHaveLength(4)
   })
 
   test("preserves every class/role member above the choice limit", async () => {
@@ -146,10 +207,20 @@ describe("job class before runtime role and model", () => {
     }
   })
 
-  test("low class confidence stops before any role/model request", async () => {
+  test("low class confidence exposes bounded eligibility signals but cannot dispatch", async () => {
     const { client, calls } = fixture({ low: "jobClass" })
-    await expect(selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research")]), options)).rejects.toMatchObject({ reason: "low_confidence" })
+    const row = candidate("PRIVATE_MODEL", "research")
+    row.facts = { ...row.facts, contextLength: 64000, toolCall: true, inputModalities: ["text", "image"], referencePrice: {
+      kind: "public-api-reference", currency: "USD", source: "https://models.dev/api.json", sourceModel: "openai/example",
+      inputPerMillion: 2, outputPerMillion: 10,
+    } }
+    await expect(selectJobClassModel(client, request([row]), options)).rejects.toMatchObject({ reason: "low_confidence" })
     expect(calls).toHaveLength(1)
+    expect(JSON.parse(calls[0]!.state).eligibility).toMatchObject({ models: 1,
+      capabilities: { tools: 1, images: 1, context: { min: 64000, max: 64000 } },
+      publicReferenceOnlyUSDPerMillion: { models: 1, input: { min: 2, max: 2 }, output: { min: 10, max: 10 } },
+    })
+    expect(calls[0]!.state).not.toContain("PRIVATE_MODEL")
   })
 
   test("rejects malformed probability distributions instead of choosing a default", async () => {
@@ -166,14 +237,19 @@ describe("job class before runtime role and model", () => {
     expect(calls).toHaveLength(0)
   })
 
-  test("reads cached membership once per model and excludes weak rows from an otherwise eligible class", async () => {
-    const { client, calls } = fixture()
+  test("reads membership once per model and compares confirmed with weak candidates", async () => {
+    const { client, calls } = fixture({ target: "WEAK_MODEL" })
     const lookups: string[] = []
-    await selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research"), candidate("PRIVATE_MODEL", "worker"), candidate("WEAK_MODEL", "research")]), {
-      ...options, readClassMembership: (model) => { lookups.push(model.id); return [tag("research", model.id === "WEAK_MODEL" ? 0.1 : 1)] },
+    const answer = await selectJobClassModel(client, request([candidate("PRIVATE_MODEL", "research"), candidate("PRIVATE_MODEL", "worker"), candidate("WEAK_MODEL", "research"), candidate("UNSUITABLE", "research")]), {
+      ...options, readClassMembership: (model) => { lookups.push(model.id); return [model.id === "UNSUITABLE" ? tag("research", 1, "unsuitable") : tag("research", model.id === "WEAK_MODEL" ? 0.1 : 1)] },
     })
-    expect(lookups).toEqual(["PRIVATE_MODEL", "WEAK_MODEL"])
-    expect(JSON.stringify(calls[2])).not.toContain("WEAK_MODEL")
+    expect(answer.model.id).toBe("WEAK_MODEL")
+    expect(lookups).toEqual(["PRIVATE_MODEL", "WEAK_MODEL", "UNSUITABLE"])
+    const q = calls[2]!.questions.candidate!
+    if (q.type !== "choice") throw new Error("expected model choices")
+    const picks = Object.values(q.criteria).map(value => JSON.parse(value).jobClassMembership)
+    expect(picks).toEqual([{ status: "confirmed", suitability: "suitable", confidence: 1 }, { status: "unconfirmed", suitability: "suitable", confidence: 0.1 }])
+    expect(JSON.parse(calls[3]!.state).selectedCandidate.jobClassMembership).toEqual(picks[1])
   })
 
   test("invalid group selection preserves class, role and group evidence", async () => {

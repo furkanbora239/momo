@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { z } from "zod"
+import { reasoningLevels } from "../native-catalog/reasoning-variants"
 import type { NativeTask, NativeTaskRepository } from "./types"
 
 const modelSchema = z.object({ providerID: z.string().min(1), id: z.string().min(1) })
@@ -9,7 +10,7 @@ const candidateSchema = z.object({ role: roleSchema, model: modelSchema }).passt
 const taskSchema = z.object({
   id: z.string().min(1), rootTaskID: z.string().min(1), parentTaskID: z.string().optional(),
   rootSessionID: z.string().min(1), parentSessionID: z.string().min(1), sessionID: z.string().optional(),
-  kind: z.enum(["task", "consultation"]), parentRole: roleSchema, role: roleSchema.optional(), model: modelSchema.optional(),
+  kind: z.enum(["task", "consultation"]), parentRole: roleSchema, role: roleSchema.optional(), model: modelSchema.optional(), variant: z.enum(reasoningLevels).optional(), excludedAdvisors: z.array(modelSchema).optional(),
   requiredRole: roleSchema.optional(), sourceDecisionID: z.string().optional(), maintenance: z.literal(true).optional(),
   decisionId: z.string().optional(), candidates: z.array(candidateSchema).optional(),
   usage: z.object({ inputTokens: z.number(), outputTokens: z.number(), scope: z.literal("session_cumulative") }).optional(),
@@ -17,8 +18,14 @@ const taskSchema = z.object({
   state: z.enum(["awaiting_selection", "queued", "running", "waiting_question", "waiting_children", "succeeded", "failed", "cancelled", "interrupted"]),
   prompt: z.string(), scope: z.string().optional(), acceptance: z.string().optional(),
   createdAt: z.number(), updatedAt: z.number(), attempts: z.number().int().nonnegative(), progress: z.string().optional(),
+  pendingWorkerFailure: z.object({ error: z.string(), observedAt: z.number() }).optional(),
+  failedWorkerAttempt: z.object({ model: modelSchema, sessionID: z.string(), decisionId: z.string(), failureID: z.string(),
+    reason: z.enum(["rate_limit", "payment_required"]), failedAt: z.number() }).optional(),
+  workerRetryAt: z.number().finite().positive().optional(),
+  replacementStart: z.enum(["pending", "issued"]).optional(),
+  toolStarted: z.literal(true).optional(),
   activeTools: z.array(z.object({ id: z.string(), name: z.string(), startedAt: z.number() })),
-  question: z.object({ id: z.string(), prompt: z.string(), options: z.array(z.string()).optional(), form: z.record(z.string(), z.unknown()).optional() }).optional(),
+  question: z.object({ id: z.string(), prompt: z.string(), transport: z.literal("parent").optional(), options: z.array(z.string()).optional(), form: z.record(z.string(), z.unknown()).optional() }).optional(),
   questionDelivery: z.enum(["pending", "sent"]).optional(), questionDeadlineAt: z.number().optional(), questionEscalated: z.boolean().optional(),
   answer: z.unknown().optional(), answerStatus: z.enum(["pending", "sent"]).optional(), childrenWakePending: z.boolean().optional(), parentWakeID: z.string().optional(), waitForTaskID: z.string().optional(), resumeInPlace: z.boolean().optional(),
   executionOutcome: z.object({ state: z.enum(["succeeded", "failed"]), result: z.string().optional(), error: z.string().optional() }).optional(),

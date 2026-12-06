@@ -1,5 +1,6 @@
+import { nativeModelRejectionSummary, parseNativeModelRejection, type NativeModelRejection } from "../native-catalog/model-continuity-evidence"
 import { parseNativeQuotaFailure, type NativeQuotaFailure } from "../native-catalog/model-quota-evidence"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { isMessageNotFoundError, type FormFields, type SessionInfo, type V2Event } from "@opencode/client"
 import type { NativeTask, NativeTaskEvent, NativeTaskQuestion, NativeTaskRepository, NativeTaskRole, NativeTaskRuntime } from "../native-task/types"
 import { childrenWakeMessageID, deliveryMessageID } from "./delivery-message-id"
@@ -16,6 +17,8 @@ type NativeSessionMetadata = {
 
 export type NativeSessionRuntime = NativeTaskRuntime & {
   onFormEvent(event: V2Event): Promise<boolean>
+  askParent(sessionID: string, prompt: string, options: string[] | undefined, signal: AbortSignal): Promise<unknown>
+  currentUserTurn(sessionID: string): Promise<{ id: string; text: string } | undefined>
 }
 
 export function createNativeSessionRuntime(input: {
@@ -24,18 +27,20 @@ export function createNativeSessionRuntime(input: {
   resolveOwnedRole: (session: SessionInfo) => NativeTaskRole | undefined
   resolveOwnedAgentID: (role: NativeTaskRole) => string | undefined
   verifySessionOwner: (session: SessionInfo) => Promise<void>
-  beforeModelRequest?: (session: SessionInfo) => Promise<void>
+  beforeModelRequest?: (session: SessionInfo, maintenance: boolean) => Promise<void>
   onParentAnswer?: (taskID: string, questionID: string, answer: unknown, replyingSessionID: string) => Promise<void>
   onEvent?: (event: NativeTaskEvent) => Promise<void>
 }): NativeSessionRuntime {
+  const parentAnswers = new Map<string, { questionID: string; resolve: (answer: unknown) => void; signal: AbortSignal }>()
   let clientPromise: Promise<NativeV2Client> | undefined
   const client = () => {
     clientPromise ??= input.client === undefined ? discoverNativeV2Client() : Promise.resolve(input.client)
     return clientPromise
   }
 
-  async function resolveCaller(sessionID: string): Promise<{ role: NativeTaskRole; rootSessionID: string }> {
+  async function resolveCaller(sessionID: string): ReturnType<NativeTaskRuntime["resolveCaller"]> {
     const session = await ownedSession(sessionID)
+    const model = session.model && { providerID: session.model.providerID, id: session.model.id }
     const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
     if (metadata !== undefined) {
       const task = await input.repository.get(metadata.taskID)
@@ -44,17 +49,26 @@ export function createNativeSessionRuntime(input: {
       }
       const role = input.resolveOwnedRole(session)
       if (role !== metadata.role) throw new Error("OpenCode child session role does not match its durable assignment")
-      return { role, rootSessionID: metadata.rootSessionID }
+      return { role, rootSessionID: metadata.rootSessionID, ...(model ? { model } : {}) }
     }
     if (session.parentID !== undefined) throw new Error("Untracked OpenCode child sessions cannot create native tasks")
     const role = input.resolveOwnedRole(session)
     if (role === undefined) throw new Error("Only sessions running an installed momo agent can create native tasks")
-    return { role, rootSessionID: session.id }
+    return { role, rootSessionID: session.id, ...(model ? { model } : {}) }
+  }
+
+  async function currentUserTurn(sessionID: string): Promise<{ id: string; text: string } | undefined> {
+    const session = await ownedSession(sessionID)
+    if (session.parentID !== undefined) return undefined
+    const messages = await (await client()).session.context({ sessionID })
+    const latest = messages.filter(message => message.type === "user").at(-1)
+    if (latest === undefined) return undefined
+    return { id: latest.id, text: latest.text }
   }
 
   async function createSession(args: Parameters<NativeTaskRuntime["createSession"]>[0]): Promise<{ sessionID: string }> {
     const api = await client()
-    const sessionID = stableID("ses", args.taskID, 26)
+    const sessionID = stableID("ses", args.replacement ? `replacement:${args.taskID}` : args.taskID, 26)
     const agentID = input.resolveOwnedAgentID(args.role)
     if (agentID === undefined) throw new Error(`No installed momo agent is registered for role ${args.role}`)
     const expected: NativeSessionMetadata = {
@@ -65,11 +79,15 @@ export function createNativeSessionRuntime(input: {
       role: args.role,
       model: args.model,
     }
+    // OpenCode automatically prompts a physical parent on child completion.
+    // Headless research keeps its logical parent in the durable assignment only.
+    const headless = args.role === "catalog-researcher" && (await input.repository.get(args.taskID))?.maintenance === true
+    const physicalParent = headless ? undefined : args.parentSessionID
     const existing = await findSession(api, sessionID)
     if (existing !== undefined) {
       await input.verifySessionOwner(existing)
       const parent = await ownedSession(args.parentSessionID)
-      if (!sameMetadata(readNativeMetadata(existing.metadata?.momoNativeTask), expected) || existing.parentID !== args.parentSessionID || existing.agent !== agentID || !sameModel(existing.model, args.model) || existing.projectID !== parent.projectID || existing.location.directory !== parent.location.directory) {
+      if (!sameMetadata(readNativeMetadata(existing.metadata?.momoNativeTask), expected) || existing.parentID !== physicalParent || existing.agent !== agentID || !sameModel(existing.model, args.model) || existing.projectID !== parent.projectID || existing.location.directory !== parent.location.directory) {
         throw new Error("Deterministic OpenCode session ID is already owned by another task")
       }
       return { sessionID: existing.id }
@@ -77,14 +95,14 @@ export function createNativeSessionRuntime(input: {
     const parent = await ownedSession(args.parentSessionID)
     const created = await api.session.create({
       id: sessionID,
-      parentID: args.parentSessionID,
+      ...(physicalParent ? { parentID: physicalParent } : {}),
       title: `momo task ${args.taskID}`,
       agent: agentID,
-      model: { providerID: args.model.providerID, id: args.model.id },
+      model: { providerID: args.model.providerID, id: args.model.id, ...(args.variant ? { variant: args.variant } : {}) },
       location: { directory: parent.location.directory },
       metadata: { momoNativeTask: expected },
     })
-    if (created.id !== sessionID || created.parentID !== args.parentSessionID || created.agent !== agentID || !sameModel(created.model, args.model) || created.projectID !== parent.projectID || created.location.directory !== parent.location.directory) {
+    if (created.id !== sessionID || created.parentID !== physicalParent || created.agent !== agentID || !sameModel(created.model, args.model) || (args.variant !== undefined && created.model?.variant !== args.variant) || created.projectID !== parent.projectID || created.location.directory !== parent.location.directory) {
       throw new Error("OpenCode child session does not match its durable task assignment")
     }
     return { sessionID: created.id }
@@ -93,9 +111,12 @@ export function createNativeSessionRuntime(input: {
   async function start(args: Parameters<NativeTaskRuntime["start"]>[0]): Promise<void> {
     await ownedSession(args.sessionID)
     const task = await findTaskBySession(input.repository, args.sessionID)
-    const messageID = stableID("msg", `start:${task.id}`, 26)
+    const messageID = startMessageID(task.id, task.failedWorkerAttempt !== undefined)
     const api = await client()
     await admitModelRequest(args.sessionID)
+    if (args.deadlineAt !== undefined && Date.now() >= args.deadlineAt) {
+      throw new Error("The provider retry window expired before prompt admission. Check availability before creating another task.")
+    }
     launchPrompt(api, args.sessionID, args.prompt, messageID, onLaunchError)
   }
 
@@ -122,10 +143,23 @@ export function createNativeSessionRuntime(input: {
       const result = resultFromMessages(messages)
       if (result.aborted) return { state: "interrupted", ...(usage !== undefined ? { usage } : {}) }
       if (session.outcome === "succeeded") return { state: "succeeded", result: result.text, ...(usage !== undefined ? { usage } : {}) }
-      if (session.outcome === "failed") return { state: "failed", error: result.error, failureID: result.failureID, failureModel: result.failureModel, failureAt: result.failureAt, failureQuota: result.failureQuota, result: result.text, ...(usage !== undefined ? { usage } : {}) }
+      if (session.outcome === "failed" || result.completed && result.error !== undefined) {
+        const metadata = readNativeMetadata(session.metadata?.momoNativeTask)
+        const initialPrompt = metadata && startMessageID(metadata.taskID, false)
+        const tokens = session.tokens
+        const rejectedBeforeWork = session.outcome === "failed" && result.failureRejection !== undefined &&
+          tokens.input === 0 && tokens.output === 0 && tokens.reasoning === 0 && tokens.cache?.read === 0 && tokens.cache?.write === 0 &&
+          messages[0]?.type === "user" && messages[0].id === initialPrompt &&
+          messages[1]?.type === "assistant" && messages[1].id === result.failureID && messages[1].content.length === 0 &&
+          messages.slice(2).every(message => message.type === "idle")
+        return {
+          state: "failed", error: result.error, failureID: result.failureID, failureModel: result.failureModel,
+          failureAt: result.failureAt, failureQuota: result.failureQuota, failureRejection: result.failureRejection,
+          ...(rejectedBeforeWork ? { rejectedBeforeWork: true } : {}), result: result.text, ...(usage !== undefined ? { usage } : {}),
+        }
+      }
       if (session.outcome === "interrupted") return { state: "interrupted", ...(usage !== undefined ? { usage } : {}) }
       if (result.completed) {
-        if (result.error !== undefined) return { state: "failed", error: result.error, failureID: result.failureID, failureModel: result.failureModel, failureAt: result.failureAt, failureQuota: result.failureQuota, result: result.text, ...(usage !== undefined ? { usage } : {}) }
         return { state: "succeeded", result: result.text, ...(usage !== undefined ? { usage } : {}) }
       }
       return { state: "idle", ...(usage !== undefined ? { usage } : {}) }
@@ -147,10 +181,15 @@ export function createNativeSessionRuntime(input: {
     const messageID = deliveryMessageID(args.taskID)
     const api = await client()
     if (await inspectDelivery({ parentSessionID: args.parentSessionID, messageID }) === "delivered") return { status: "delivered" }
-    if (task.parentSessionID === task.rootSessionID && (await api.session.inbox.list({ sessionID: args.parentSessionID })).some(item => item.id === messageID)) {
-      await admitModelRequest(args.parentSessionID)
-      await api.session.inbox.update({ sessionID: args.parentSessionID, inboxID: messageID, delivery: "steer" })
-      return { status: "admitted" }
+    if (task.parentSessionID === task.rootSessionID && await nativeChildResultDelivered(api, args.parentSessionID, task, args.result)) return { status: "delivered" }
+    if (task.parentSessionID === task.rootSessionID) {
+      const queued = (await api.session.inbox.list({ sessionID: args.parentSessionID })).find(item => item.id === messageID)
+      if (queued?.delivery === "steer") return { status: "admitted" }
+      if (queued !== undefined) {
+        await admitModelRequest(args.parentSessionID)
+        await api.session.inbox.update({ sessionID: args.parentSessionID, inboxID: messageID, delivery: "steer" })
+        return { status: "admitted" }
+      }
     }
     if (task.parentSessionID === task.rootSessionID) await admitModelRequest(args.parentSessionID)
     await api.session.synthetic({
@@ -163,6 +202,24 @@ export function createNativeSessionRuntime(input: {
       resume: task.parentSessionID === task.rootSessionID,
     })
     return { status: "admitted" }
+  }
+
+  async function nativeChildResultDelivered(api: NativeV2Client, parentSessionID: string, task: NativeTask, result: string): Promise<boolean> {
+    if (!task.sessionID || task.state !== "succeeded" || task.result !== result || task.attempts !== 1) return false
+    const opening = `<background-result kind="subagent" sessionID="${task.sessionID}" state="completed" description="momo task ${task.id}">\n`
+    const closing = "\n</background-result>"
+    try {
+      const messages = await api.session.context({ sessionID: parentSessionID })
+      return messages.some((message) => message.type === "synthetic" &&
+        message.metadata?.source === "subagent" &&
+        message.metadata?.childID === task.sessionID &&
+        message.metadata?.state === "completed" &&
+        message.text.startsWith(opening) &&
+        message.text.endsWith(closing) &&
+        message.text.slice(opening.length, -closing.length).trim() === result.trim())
+    } catch (_error) {
+      return false
+    }
   }
 
   async function inspectDelivery(args: { parentSessionID: string; messageID: string }): Promise<"missing" | "admitted" | "delivered"> {
@@ -180,59 +237,125 @@ export function createNativeSessionRuntime(input: {
   }
 
   async function closeQuestion(task: NativeTask): Promise<void> {
-    await closeForwardedQuestionForms(await client(), task)
+    const api = await client()
+    if (task.question === undefined) return
+    const inboxID = questionNotificationID(task.id, task.question.id)
+    for (const sessionID of new Set([task.parentSessionID, task.rootSessionID])) {
+      if ((await api.session.inbox.list({ sessionID })).some((item) => item.id === inboxID)) await api.session.inbox.cancel({ sessionID, inboxID })
+    }
+    if (task.question.transport !== "parent") await closeForwardedQuestionForms(api, task)
+  }
+
+  async function retireLegacyQuestion(task: NativeTask): Promise<void> {
+    const api = await client()
+    await closeForwardedQuestionForms(api, task)
+    if (task.sessionID === undefined || task.question === undefined) return
+    if (!(await api.session.form.list({ sessionID: task.sessionID })).some(form => form.id === task.question?.id)) return
+    await api.session.interrupt({ sessionID: task.sessionID })
+    if ((await api.session.form.list({ sessionID: task.sessionID })).some(form => form.id === task.question?.id)) {
+      await api.session.form.cancel({ sessionID: task.sessionID, formID: task.question.id })
+    }
+  }
+
+  async function askParent(sessionID: string, prompt: string, options: string[] | undefined, signal: AbortSignal): Promise<unknown> {
+    const session = await ownedSession(sessionID)
+    const caller = await resolveCaller(sessionID)
+    const task = await findTaskBySession(input.repository, sessionID)
+    if (session.parentID === undefined || task.kind !== "task" || task.maintenance || caller.rootSessionID !== task.rootSessionID || task.state !== "running") {
+      throw new Error("Only a running managed task can ask its parent")
+    }
+    if (parentAnswers.has(sessionID)) throw new Error("This task already has a pending parent question")
+    if (input.onEvent === undefined) throw new Error("Native task event handler is not wired")
+    const id = randomUUID()
+    const answer = Promise.withResolvers<unknown>()
+    const abort = () => answer.resolve(undefined)
+    // The durable question remains pending if an execution or its host stops.
+    signal.throwIfAborted()
+    signal.addEventListener("abort", abort, { once: true })
+    parentAnswers.set(sessionID, { questionID: id, resolve: answer.resolve, signal })
+    try {
+      await input.onEvent({ id: `ask-parent:${id}`, type: "question.asked", sessionID, question: { id, prompt, options, transport: "parent" } })
+      const value = await answer.promise
+      signal.throwIfAborted()
+      return value
+    } finally {
+      parentAnswers.delete(sessionID)
+      signal.removeEventListener("abort", abort)
+    }
   }
 
   async function ask(args: Parameters<NativeTaskRuntime["ask"]>[0]): Promise<void> {
     const api = await client()
     await ownedSession(args.parentSessionID)
     if (!await questionIsPending(args.taskID, args.question.id, false)) return
-    await createQuestionForm(api, args.parentSessionID, args.taskID, args.question, "question")
-    if (!await questionIsPending(args.taskID, args.question.id, false)) {
-      await closeForwardedQuestionForms(api, await requiredTask(args.taskID))
-      return
-    }
     if ((await requiredTask(args.taskID)).parentTaskID !== undefined) return
-    await admitModelRequest(args.parentSessionID)
-    await api.session.synthetic({
-      sessionID: args.parentSessionID,
-      id: questionNotificationID(args.taskID, args.question.id),
-      text: `A child task is waiting for a decision. Task ID: ${args.taskID}. Question ID: ${args.question.id}. ${args.question.prompt}. Fields and options: ${JSON.stringify(args.question.form ?? { options: args.question.options })}. Use momo_task answer with this task ID, question ID, and your answer before continuing.`,
-      description: `Native task ${args.taskID} question ${args.question.id}`,
-      metadata: { momoNativeQuestionNotification: { taskID: args.taskID, questionID: args.question.id } },
-      delivery: "steer",
-      resume: true,
-    })
-    if (!await questionIsPending(args.taskID, args.question.id, false)) await closeForwardedQuestionForms(api, await requiredTask(args.taskID))
+    await notifyParentQuestion(api, args.parentSessionID, args.taskID, args.question)
+
+    if (!await questionIsPending(args.taskID, args.question.id, false)) await closeQuestion(await requiredTask(args.taskID))
   }
 
   async function escalateQuestion(args: Parameters<NativeTaskRuntime["escalateQuestion"]>[0]): Promise<void> {
     await ownedSession(args.rootSessionID)
     const api = await client()
     if (!await questionIsPending(args.taskID, args.question.id, true)) return
-    await createQuestionForm(api, args.rootSessionID, args.taskID, args.question, "escalation")
-    if (!await questionIsPending(args.taskID, args.question.id, true)) await closeForwardedQuestionForms(api, await requiredTask(args.taskID))
+    await notifyParentQuestion(api, args.rootSessionID, args.taskID, args.question)
+    if (!await questionIsPending(args.taskID, args.question.id, true)) await closeQuestion(await requiredTask(args.taskID))
+  }
+
+  async function notifyParentQuestion(api: NativeV2Client, sessionID: string, taskID: string, question: NativeTaskQuestion): Promise<void> {
+    const id = questionNotificationID(taskID, question.id)
+    if (await inspectDelivery({ parentSessionID: sessionID, messageID: id }) !== "missing") return
+    await admitModelRequest(sessionID)
+    await api.session.synthetic({
+      sessionID, id,
+      text: `A child task is waiting for a decision. Task ID: ${taskID}. Question ID: ${question.id}. ${question.prompt}. Fields and options: ${JSON.stringify(question.form ?? { options: question.options })}. Inspect the task and available evidence. Use momo_task answer for this task and question. If essential user-specific input is missing and you are the root orchestrator, ask a contextual user question before answering the child.`,
+      description: `Native task ${taskID} question ${question.id}`,
+      metadata: { momoNativeQuestionNotification: { taskID, questionID: question.id } },
+      delivery: "steer", resume: true,
+    })
   }
 
   async function answer(args: Parameters<NativeTaskRuntime["answer"]>[0]): Promise<void> {
     const api = await client()
     await ownedSession(args.sessionID)
-    const form = await api.session.form.get({ sessionID: args.sessionID, formID: args.questionID })
-    await admitModelRequest(args.sessionID)
-    await api.session.form.reply({
-      sessionID: args.sessionID,
-      formID: args.questionID,
-      answer: normalizeAnswer(args.answer, form.fields),
-    })
     const task = await findTaskBySession(input.repository, args.sessionID)
-    await closeForwardedQuestionForms(api, task)
+    if (task.question?.transport !== "parent"
+      && (await api.session.form.list({ sessionID: args.sessionID })).some(form => form.id === args.questionID)) {
+      try {
+        const form = await api.session.form.get({ sessionID: args.sessionID, formID: args.questionID })
+        await admitModelRequest(args.sessionID)
+        await api.session.form.reply({
+          sessionID: args.sessionID,
+          formID: args.questionID,
+          answer: normalizeAnswer(args.answer, form.fields),
+        })
+        await closeForwardedQuestionForms(api, task)
+        return
+      } catch (error) {
+        if (!isNotFound(error)) throw error
+      }
+    }
+    const messageID = stableID("msg", `answer:${task.id}:${args.questionID}`, 26)
+    if (await inspectDelivery({ parentSessionID: args.sessionID, messageID }) !== "missing") return
+    await admitModelRequest(args.sessionID)
+    const waiter = parentAnswers.get(args.sessionID)
+    if (waiter?.questionID === args.questionID && !waiter.signal.aborted) {
+      waiter.resolve(args.answer)
+      return
+    }
+    await api.session.synthetic({
+      sessionID: args.sessionID, id: messageID,
+      text: `Your parent answered the pending question ${args.questionID}: ${JSON.stringify(args.answer)}. Continue the same task with this answer.`,
+      description: `Native task ${task.id} parent answer`, delivery: "steer", resume: true,
+    })
   }
 
   async function continueParent(args: Parameters<NativeTaskRuntime["continueParent"]>[0]): Promise<{ status: "admitted" | "delivered" }> {
     await ownedSession(args.sessionID)
     const messageID = childrenWakeMessageID(args.taskID, args.wakeID ?? args.message)
     const api = await client()
-    if (await inspectDelivery({ parentSessionID: args.sessionID, messageID }) === "delivered") return { status: "delivered" }
+    const existing = await inspectDelivery({ parentSessionID: args.sessionID, messageID })
+    if (existing !== "missing") return { status: existing === "delivered" ? "delivered" : "admitted" }
     const ids = new Set((args.childTaskIDs ?? []).map(deliveryMessageID))
     for (const item of await api.session.inbox.list({ sessionID: args.sessionID })) {
       if (ids.has(item.id)) await api.session.inbox.cancel({ sessionID: args.sessionID, inboxID: item.id })
@@ -269,7 +392,9 @@ export function createNativeSessionRuntime(input: {
 
   async function admitModelRequest(sessionID: string): Promise<void> {
     const session = await ownedSession(sessionID)
-    await input.beforeModelRequest?.(session)
+    const maintenance = session.agent === "momo-catalog-researcher" && (await findTaskBySession(input.repository, sessionID)).maintenance === true
+    if (maintenance && session.parentID !== undefined) throw new Error("Legacy attached maintenance cannot resume without waking its parent")
+    await input.beforeModelRequest?.(session, maintenance)
   }
 
   async function questionIsPending(taskID: string, questionID: string, escalated: boolean): Promise<boolean> {
@@ -290,6 +415,7 @@ export function createNativeSessionRuntime(input: {
 
   return {
     resolveCaller,
+    currentUserTurn,
     createSession,
     start,
     inspect,
@@ -300,11 +426,13 @@ export function createNativeSessionRuntime(input: {
     childrenWakeMessageID,
     inspectDelivery,
     closeQuestion,
+    retireLegacyQuestion,
     ask,
     escalateQuestion,
     answer,
     continueParent,
     onFormEvent,
+    askParent,
   }
 }
 
@@ -341,26 +469,6 @@ async function findTaskBySession(repository: NativeTaskRepository, sessionID: st
   return task
 }
 
-async function createQuestionForm(api: NativeV2Client, sessionID: string, taskID: string, question: NativeTaskQuestion, kind: "question" | "escalation"): Promise<void> {
-  const questionID = question.id
-  const formID = questionFormID(kind, taskID, questionID)
-  const existing = await api.session.form.list({ sessionID })
-  if (existing.some((form) => form.id === formID)) return
-  const metadata = {
-    momoNativeFormKind: kind,
-    momoNativeTaskID: taskID,
-    momoNativeQuestionID: questionID,
-    momoNativeFormID: formID,
-  }
-  await api.session.form.create({
-    sessionID,
-    id: formID,
-    title: question.prompt,
-    fields: formFields(question.form),
-    metadata,
-  })
-}
-
 function questionFormID(kind: "question" | "escalation", taskID: string, questionID: string): string {
   return stableID("frm", `${kind}:${taskID}:${questionID}`, 24)
 }
@@ -370,10 +478,6 @@ function questionNotificationID(taskID: string, questionID: string): string {
 }
 
 async function closeForwardedQuestionForms(api: NativeV2Client, task: NativeTask): Promise<void> {
-  if (task.question !== undefined) {
-    const inboxID = questionNotificationID(task.id, task.question.id)
-    if ((await api.session.inbox.list({ sessionID: task.parentSessionID })).some((item) => item.id === inboxID)) await api.session.inbox.cancel({ sessionID: task.parentSessionID, inboxID })
-  }
   const expectedIDs = new Set([
     questionFormID("question", task.id, task.question?.id ?? ""),
     questionFormID("escalation", task.id, task.question?.id ?? ""),
@@ -382,12 +486,6 @@ async function closeForwardedQuestionForms(api: NativeV2Client, task: NativeTask
     const activeForms = await api.session.form.list({ sessionID })
     for (const form of activeForms) if (expectedIDs.has(form.id)) await api.session.form.cancel({ sessionID, formID: form.id })
   }
-}
-
-function formFields(value: unknown): FormFields {
-  const fields = asRecord(value)?.fields
-  if (Array.isArray(fields) && fields.length > 0) return fields as FormFields
-  return [{ key: "answer", title: "Answer", type: "string", required: true }]
 }
 
 function normalizeAnswer(value: unknown, fields: FormFields): Record<string, string | number | boolean | string[]> {
@@ -408,12 +506,12 @@ function isAnswerValue(value: unknown): value is string | number | boolean | str
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || (Array.isArray(value) && value.every((item) => typeof item === "string"))
 }
 
-function resultFromMessages(messages: Awaited<ReturnType<NativeV2Client["session"]["context"]>>): { completed: boolean; text: string; error?: string; failureID?: string; failureModel?: NativeTask["model"]; failureAt?: number; failureQuota?: NativeQuotaFailure; aborted?: boolean } {
+function resultFromMessages(messages: Awaited<ReturnType<NativeV2Client["session"]["context"]>>): { completed: boolean; text: string; error?: string; failureID?: string; failureModel?: NativeTask["model"]; failureAt?: number; failureQuota?: NativeQuotaFailure; failureRejection?: NativeModelRejection; aborted?: boolean } {
   const latest = [...messages].reverse().find((message) => message.type === "assistant")
   if (latest?.type !== "assistant" || latest.time.completed === undefined) return { completed: false, text: "" }
   const text = latest.content.filter((part) => part.type === "text").map((part) => part.text).join("")
-  const error = latest.error === undefined ? undefined : JSON.stringify(latest.error)
-  return { completed: true, text, ...(error !== undefined ? { error, failureID: latest.id, failureModel: latest.model, failureAt: latest.time.completed, failureQuota: parseNativeQuotaFailure(latest.error) } : {}), ...(latest.error?.type === "aborted" ? { aborted: true } : {}) }
+  const error = latest.error === undefined ? undefined : nativeModelRejectionSummary(latest.error) ?? JSON.stringify(latest.error)
+  return { completed: true, text, ...(error !== undefined ? { error, failureID: latest.id, failureModel: latest.model, failureAt: latest.time.completed, failureQuota: parseNativeQuotaFailure(latest.error), failureRejection: parseNativeModelRejection(latest.error) } : {}), ...(latest.error?.type === "aborted" ? { aborted: true } : {}) }
 }
 
 function sessionUsage(session: SessionInfo): { inputTokens: number; outputTokens: number; scope: "session_cumulative" } | undefined {
@@ -454,6 +552,10 @@ function isNotFound(error: unknown): boolean {
   const record = asRecord(error)
   const message = error instanceof Error ? error.message : String(error)
   return record?.status === 404 || record?.statusCode === 404 || /session not found|not found.*session|form not found/i.test(message)
+}
+
+function startMessageID(taskID: string, replacement: boolean): string {
+  return stableID("msg", replacement ? `replacement-start:${taskID}` : `start:${taskID}`, 26)
 }
 
 function stableID(prefix: string, source: string, length: number): string {

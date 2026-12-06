@@ -1,4 +1,5 @@
 import type { NativeTask, NativeTaskKind, NativeTaskRepository, NativeTaskRole } from "../native-task"
+import { presentReferencePrice } from "../native-catalog/price-presentation"
 import { nativeAgentPermissions, nativeToolAllowed } from "./role-policy"
 
 const previewLimit = 2048
@@ -27,10 +28,14 @@ export function compactTask(task: NativeTask, includeResult = true) {
   const optionsFit = options === undefined || Buffer.byteLength(JSON.stringify(options)) <= 2048
   return {
     id: task.id, kind: task.kind, state: task.state, decisionId: task.decisionId,
+    objective: task.objective ? { phase: task.objective.phase, text: bounded(task.objective.text, 512), criteria: task.objective.criteria.map((criterion) => ({ id: criterion.id, verdict: criterion.verdict, evidenceTaskID: criterion.evidenceTaskID, reviewOwnerTaskID: criterion.reviewOwnerTaskID, evidenceCount: criterion.evidence?.length ?? 0, deficiencyCount: criterion.deficiencies?.length ?? 0 })) } : undefined,
+    topology: task.topology, topologyRationale: bounded(task.topologyRationale, 256), revisionOfTaskID: task.revisionOfTaskID, revisionSequence: task.revisionSequence, criterionIDs: task.criterionIDs,
     rootTaskID: task.rootTaskID, parentTaskID: task.parentTaskID, sessionID: task.sessionID,
-    role: task.role, model: task.model, rolePermissions: task.role === undefined ? undefined : rolePermissions(task.role),
+    role: task.role, model: task.model, ...(task.variant ? { variant: task.variant } : {}), rolePermissions: task.role === undefined ? undefined : rolePermissions(task.role),
     execution: { status: task.executionOutcome?.state ?? task.state, verification: "unknown" as const },
     createdAt: task.createdAt, updatedAt: task.updatedAt, attempts: task.attempts,
+    failedWorkerAttempt: task.failedWorkerAttempt, workerRetryAt: task.workerRetryAt,
+    checkingWorkerRejection: task.pendingWorkerFailure !== undefined ? true : undefined,
     activity: { progress: terminal ? undefined : bounded(task.progress), lastActivityAt: task.lastActivityAt, activeTools: terminal ? [] : task.activeTools.slice(0, 10).map((tool) => ({ name: bounded(tool.name, 128), startedAt: tool.startedAt })), activeToolCount: terminal ? 0 : task.activeTools.length },
     selection: { required: task.state === "awaiting_selection", candidateCount: task.state === "awaiting_selection" ? task.candidates?.length ?? 0 : 0 },
     error: task.state === "failed" || task.state === "awaiting_selection" || task.state === "interrupted" ? bounded(task.error, 1024) : undefined,
@@ -63,7 +68,9 @@ function modelFacts(value: unknown) {
   const facts = typeof value === "object" && value !== null ? value as Record<string, unknown> : {}
   const number = (key: string) => typeof facts[key] === "number" ? facts[key] : undefined
   const string = (key: string) => typeof facts[key] === "string" ? bounded(facts[key], 256) : undefined
-  return { toolCall: typeof facts.toolCall === "boolean" ? facts.toolCall : undefined, contextLength: number("contextLength"), inputPricePerMillion: number("inputPricePerMillion"), outputPricePerMillion: number("outputPricePerMillion"), priceCurrency: string("priceCurrency"), priceSource: string("priceSource") }
+  const inputPricePerMillion = number("inputPricePerMillion")
+  const outputPricePerMillion = number("outputPricePerMillion")
+  return { toolCall: typeof facts.toolCall === "boolean" ? facts.toolCall : undefined, contextLength: number("contextLength"), inputPricePerMillion, outputPricePerMillion, priceCurrency: string("priceCurrency"), priceSource: string("priceSource"), priceOrigin: string("priceOrigin"), priceLabel: inputPricePerMillion !== undefined || outputPricePerMillion !== undefined ? "Listed rate, not verified account billing" : undefined, referencePrice: presentReferencePrice(facts.referencePrice) }
 }
 
 export function candidatePage(task: NativeTask, options: TaskPage & { role?: NativeTaskRole; providerID?: string }) {
@@ -77,7 +84,20 @@ export function resultPage(task: NativeTask, options: TaskPage) {
   const offset = options.offset ?? 0
   const end = offset + Math.min(options.limit ?? 4096, 16384)
   const result = task.result?.slice(offset, end)
-  return { taskID: task.id, state: task.state, verification: "unknown" as const, available: task.result !== undefined, result, offset, resultLength: task.result?.length ?? 0, nextOffset: task.result !== undefined && end < task.result.length ? end : undefined }
+  return { taskID: task.id, state: task.state, verification: "unknown" as const, objectivePhase: task.objective?.phase, available: task.result !== undefined, result, offset, resultLength: task.result?.length ?? 0, nextOffset: task.result !== undefined && end < task.result.length ? end : undefined }
+}
+
+export function objectivePage(task: NativeTask, options: TaskPage & { criterionID?: string }) {
+  const objective = task.objective
+  if (!objective) return { taskID: task.id, available: false }
+  if (!options.criterionID) return { taskID: task.id, available: true, phase: objective.phase, text: bounded(objective.text, 4096), textLength: objective.text.length, textTruncated: Buffer.byteLength(objective.text) > 4096, constraints: objective.constraints.map((item) => bounded(item, 512)), options: objective.options.map((item) => bounded(item, 512)), criteria: objective.criteria.map((item) => ({ id: item.id, text: bounded(item.text, 512), verdict: item.verdict, evidenceTaskID: item.evidenceTaskID, reviewOwnerTaskID: item.reviewOwnerTaskID, evidenceCount: item.evidence?.length ?? 0, deficiencyCount: item.deficiencies?.length ?? 0 })) }
+  const criterion = objective.criteria.find((item) => item.id === options.criterionID)
+  if (!criterion) throw new Error("Unknown objective criterion")
+  const offset = options.offset ?? 0
+  const limit = options.limit ?? 10
+  const evidence = criterion.evidence ?? []
+  const deficiencies = criterion.deficiencies ?? []
+  return { taskID: task.id, criterionID: criterion.id, text: criterion.text, verdict: criterion.verdict, evidenceTaskID: criterion.evidenceTaskID, reviewOwnerTaskID: criterion.reviewOwnerTaskID, evidence: evidence.slice(offset, offset + limit), deficiencies: deficiencies.slice(offset, offset + limit), offset, nextOffset: offset + limit < Math.max(evidence.length, deficiencies.length) ? offset + limit : undefined }
 }
 
 // Keys, IDs and option values are native answer protocol identifiers.

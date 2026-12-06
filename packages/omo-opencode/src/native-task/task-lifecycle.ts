@@ -1,7 +1,7 @@
 import { applyRoute, routeInput } from "./guards"
 import { handleNativeTaskEvent } from "./events"
 import { markNativeExecutionFailurePending } from "./failure-observation"
-import { errorText } from "./lifecycle"
+import { errorText, isTerminal } from "./lifecycle"
 import type { NativeTask, NativeTaskEngineOptions, NativeTaskEvent } from "./types"
 
 type TaskLifecycleOptions = {
@@ -11,6 +11,7 @@ type TaskLifecycleOptions = {
   save: (task: NativeTask) => Promise<NativeTask>
   withTaskLock: <T>(taskID: string, action: () => Promise<T>) => Promise<T>
   inPlaceLeases: Set<string>
+  workerContinuity: ReturnType<typeof import("./worker-continuity").createWorkerContinuity>
   pump: () => Promise<void>
   controls: {
     deliver(taskID: string): Promise<NativeTask>
@@ -53,7 +54,7 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
   async function reconcile(): Promise<void> {
     for (const entry of await deps.options.repository.list()) await deps.controls.reconcileBatches(entry.id)
     for (const stored of await deps.options.repository.list()) {
-      if (stored.parentTaskID !== undefined) await deps.linkToParent(stored)
+      if (stored.parentTaskID !== undefined && stored.revisionKey === undefined) await deps.linkToParent(stored)
       if (stored.state === "queued" && stored.routeStatus === "pending") {
         await deps.withTaskLock(stored.id, async () => {
           const current = await deps.get(stored.id)
@@ -66,13 +67,19 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
           await deps.save(current)
         })
       }
+      await deps.withTaskLock(stored.id, async () => deps.workerContinuity.advance(await deps.get(stored.id)))
       const beforeInspect = await deps.get(stored.id)
       await observeFailedTask(beforeInspect)
       const queuedInPlaceResume = beforeInspect.state === "queued" && beforeInspect.resumeInPlace === true
-      const inspectExistingSession = beforeInspect.parentWakeMessage === undefined && (beforeInspect.state === "running" || beforeInspect.state === "waiting_children" || queuedInPlaceResume)
+      const inspectExistingSession = beforeInspect.pendingWorkerFailure === undefined && beforeInspect.parentWakeMessage === undefined && (beforeInspect.state === "running" || beforeInspect.state === "waiting_children" || queuedInPlaceResume)
       if (inspectExistingSession && beforeInspect.sessionID !== undefined) {
         await deps.withTaskLock(stored.id, async () => {
           const current = await deps.get(stored.id)
+          if (current.replacementStart === "pending") {
+            current.state = "queued"
+            await deps.save(current)
+            return
+          }
           const inspection = await deps.options.runtime.inspect(current.sessionID ?? "")
           if (inspection.state === "running") {
             if (current.state === "queued" && current.resumeInPlace === true) deps.inPlaceLeases.add(current.id)
@@ -81,7 +88,9 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
           if (inspection.state === "succeeded") await deps.finishFromInspection(current, { state: "succeeded", result: inspection.result })
           else if (inspection.state === "failed") await deps.finishFromInspection(current, { state: "failed", error: inspection.error, result: inspection.result })
           else if (inspection.state === "missing") await deps.failMissingSession(current)
-          else {
+          else if (current.replacementStart === "issued" && inspection.state === "idle") {
+            await deps.finishFromInspection(current, { state: "failed", error: "Replacement launch could not be confirmed. Inspect the worker session before creating another task." })
+          } else {
             current.state = "interrupted"
             current.resumeInPlace = undefined
             current.waitForTaskID = undefined
@@ -108,14 +117,22 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
         })
       }
       let latest = await deps.get(stored.id)
-      if (latest.state === "waiting_question" && latest.answerStatus === "pending") {
+      if (latest.state === "waiting_question" && latest.answerStatus === undefined && latest.question?.form !== undefined && deps.options.runtime.retireLegacyQuestion !== undefined) {
         await deps.withTaskLock(latest.id, async () => {
           const current = await deps.get(latest.id)
-          if (current.state === "waiting_question" && current.answerStatus === "pending") {
-            current.state = "queued"
+          if (current.state !== "waiting_question" || current.answerStatus !== undefined || current.question?.form === undefined) return
+          if (current.question.transport !== "parent") {
+            current.question.transport = "parent"
+            if (current.questionEscalated) current.questionEscalationStatus = "pending"
+            else current.questionDelivery = "pending"
             await deps.save(current)
           }
+          await deps.options.runtime.retireLegacyQuestion?.(current)
         })
+        latest = await deps.get(stored.id)
+      }
+      if (latest.state === "waiting_question" && latest.answerStatus === "pending") {
+        await queuePendingAnswer(latest.id)
         latest = await deps.get(stored.id)
       }
       if (latest.questionDelivery === "pending" && latest.question !== undefined) await deps.controls.deliverQuestion(latest)
@@ -162,6 +179,7 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
       save: deps.save,
       now: deps.now,
       questionTimeoutMs: deps.options.questionTimeoutMs ?? 120_000,
+      observeWorkerRejection: deps.workerContinuity.observe,
       onExecutionFailure: deps.options.onExecutionFailure,
     }))
     const latest = await deps.get(task.id)
@@ -171,6 +189,12 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
     if (latest.question !== undefined && latest.state !== "waiting_question" && latest.answerStatus !== "pending") await deps.options.runtime.closeQuestion?.(latest)
     if (effectiveEvent.type === "execution.succeeded" || effectiveEvent.type === "execution.failed") {
       if (latest.parentTaskID !== undefined) await deps.retryChildWake(await deps.get(latest.parentTaskID))
+    }
+    if (latest.state === "waiting_children") {
+      for (const childID of latest.childTaskIDs) {
+        const child = await deps.options.repository.get(childID)
+        if (child?.state === "waiting_question" && child.questionDelivery === "pending") await deps.controls.deliverQuestion(child)
+      }
     }
     if (effectiveEvent.type === "children.waiting") await deps.retryChildWake(latest)
     await deps.pump()
@@ -182,13 +206,26 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
     const interrupted: string[] = []
     const recoverableTaskIDs = new Set<string>()
     let retriedFailureObservation = false
+    let retriedWorkerFailure = false
+    let retriedAnswer = false
     for (const task of await deps.options.repository.list()) {
+      if (task.state === "waiting_question" && task.answerStatus === "pending") {
+        await queuePendingAnswer(task.id)
+        retriedAnswer = true
+      }
+      if (task.state === "queued" && task.workerRetryAt !== undefined && task.workerRetryAt <= deps.now()) retriedWorkerFailure = true
       if (task.failureObservationError !== undefined) {
         await observeFailedTask(task)
         retriedFailureObservation = true
       }
       await deps.withTaskLock(task.id, async () => {
         const current = await deps.get(task.id)
+        if (current.pendingWorkerFailure !== undefined && current.state === "running") {
+          await deps.workerContinuity.advance(current)
+          retriedWorkerFailure = true
+          if (isTerminal(current.state)) recoverableTaskIDs.add(current.id)
+          return
+        }
         if (current.questionDelivery === "pending" || current.questionEscalationStatus === "pending" || current.childrenWakePending || current.dispatchStatus === "pending" || ((current.state === "succeeded" || current.state === "failed") && current.outcomeStatus !== "recorded")) {
           recoverableTaskIDs.add(current.id)
         }
@@ -227,10 +264,21 @@ export function createNativeTaskLifecycle(deps: TaskLifecycleOptions) {
       if (current.questionDelivery === "pending" && current.question !== undefined) await deps.controls.deliverQuestion(current)
       if (current.questionEscalationStatus === "pending") await deliverEscalation(current)
       if (current.childrenWakePending) await deps.retryChildWake(current)
+      if (current.delivery?.status === "pending") await deps.controls.deliver(current.id)
+      if (current.state === "failed" && current.parentTaskID !== undefined) await deps.retryChildWake(await deps.get(current.parentTaskID))
       await deps.withTaskLock(current.id, async () => deps.retryRouterRecords(await deps.get(current.id)))
     }
-    if (retriedFailureObservation) await deps.pump()
+    if (retriedFailureObservation || retriedWorkerFailure || retriedAnswer) await deps.pump()
     return interrupted
+  }
+
+  async function queuePendingAnswer(taskID: string): Promise<void> {
+    await deps.withTaskLock(taskID, async () => {
+      const current = await deps.get(taskID)
+      if (current.state !== "waiting_question" || current.answerStatus !== "pending") return
+      current.state = "queued"
+      await deps.save(current)
+    })
   }
 
   async function deliverEscalation(task: NativeTask): Promise<void> {

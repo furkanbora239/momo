@@ -39,13 +39,14 @@ describe("source-backed pricing to Jev", () => {
       } as unknown as NativeCatalogContext
       const adapter = createNativeCatalogAdapter({
         context, homeDirectory: home, knowledgeStore: store,
+        readPublishedModels: async () => new Map([["fake/free-alias", { source: "https://models.dev/api.json", inputPricePerMillion: 0, outputPricePerMillion: 0 }]]),
         readPool: () => ({ version: 1, allowed: [], updatedAt: "test" }),
         readToggles: () => ({ version: 1, disabled: [], updatedAt: "test" }),
         readHealth: () => ({}),
       })
       const facts = await adapter.catalog.listAvailable()
       const byID = new Map(facts.map((fact) => [fact.id, fact]))
-      expect(byID.get("free-alias")).toMatchObject({ inputPricePerMillion: 0, outputPricePerMillion: 0, priceCurrency: "USD", priceOrigin: source })
+      expect(byID.get("free-alias")).toMatchObject({ inputPricePerMillion: 0, outputPricePerMillion: 0, priceCurrency: "USD", priceOrigin: "https://models.dev/api.json" })
       expect(byID.get("paid-alias")).toMatchObject({ inputPricePerMillion: 0.1, outputPricePerMillion: 0.3, priceCurrency: "USD" })
       expect(byID.get("unknown-zero")).toMatchObject({ priceSource: "unknown", priceCurrency: "unknown" })
 
@@ -76,7 +77,7 @@ describe("source-backed pricing to Jev", () => {
       expect(selected.model).toMatchObject({ providerID: "fake", id: "free-alias" })
       expect(JSON.parse(transmitted["worker|fake/free-alias"]!).pricesPerMillion).toEqual({ input: 0, output: 0 })
       expect(JSON.parse(transmitted["worker|fake/free-alias"]!).priceCurrency).toBe("USD")
-      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).priceOrigin).toBe(source)
+      expect(JSON.parse(transmitted["worker|fake/free-alias"]!).priceOrigin).toBe("https://models.dev/api.json")
       expect(JSON.parse(transmitted["worker|fake/paid-alias"]!).pricesPerMillion).toEqual({ input: 0.1, output: 0.3 })
       expect(JSON.parse(transmitted["worker|fake/unknown-zero"]!).pricesPerMillion).toEqual({ input: "unknown", output: "unknown" })
       expect(store.readPrice({ providerID: "fake", id: "free-alias" })?.source).toBe(source)

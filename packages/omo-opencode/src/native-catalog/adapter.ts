@@ -8,11 +8,13 @@ import { createProviderHealthStore } from "../shared/provider-health"
 import { createNativeControlStores } from "./native-control-stores"
 import { createNativeLiveModelCache, fetchNativeLiveModels, type NativeLiveModel, type NativeLiveModelsResult } from "./live-models"
 import { nativeModelFacts, resolveNativePriceSource } from "./model-facts"
+import { registryPrice } from "./reference-prices"
 import { hasUsableModelKnowledge, hasVerifiedKnowledgeSource } from "./knowledge-facts"
 import { readBundledModelKnowledge } from "./model-cards"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
 import { resolveNativeCatalogHealthDirectory, resolveNativeOmoDirectory } from "./paths"
 import { isOfficialPublicProvider } from "./public-provider"
+import { officialOpenAIResponses, sameOpenAIConnection } from "./official-openai-responses"
 import { connectedNativeProviders, isObsoleteNativeDiscoveryFailure } from "./provider-admission"
 import type { NativeCatalogAdapterOptions, NativeCatalogModelFacts, NativeCatalogSnapshot } from "./types"
 
@@ -28,15 +30,18 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     fetchedAt: "", connectedProviders: [], models: [], sources: {}, transportModelIDs: {}, unregisteredLiveModels: {}, unavailableProviders: {},
   }
   let advisorModels = new Set((options.advisorModels ?? []).map((model) => `${model.providerID}/${model.id}`))
-  let refreshPromise: Promise<NativeCatalogSnapshot> | undefined
+  let refreshPromise: ReturnType<typeof refreshSnapshot> | undefined
   let refreshGeneration = 0
   let pendingGeneration = 0
 
-  async function refreshSnapshot(): Promise<NativeCatalogSnapshot> {
+  async function refreshSnapshot() {
     const [providerResponse, modelResponse] = await Promise.all([options.context.provider.list(), options.context.model.list()])
     const providers = providerResponse.data
     const models = modelResponse.data
-    const publishedModels = await options.readPublishedModels?.(models, providers) ?? new Map()
+    const [publishedModels, priceRegistry] = await Promise.all([
+      options.readPublishedModels?.(models, providers) ?? new Map(),
+      options.readPriceRegistry?.(),
+    ])
     const publicModels = models.filter((model) => {
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
       const provider = providers.find((item) => item.id === model.providerID)
@@ -67,7 +72,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         return { provider, connected: true }
       }
       if (!connected) unavailableProviders[provider.id] = { reason: "no active OpenCode integration connection" }
-      return { provider, connected: connected !== undefined }
+      return { provider, connected: connected !== undefined, connection: connected }
     }))
     const activeProviders = connectionStates.filter((item) => item.connected).map((item) => item.provider)
     const liveByProvider = new Map<string, NativeLiveModelsResult>()
@@ -81,7 +86,9 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     }
 
     const eligibleIDs = new Set(activeProviders.map((provider) => provider.id))
+    const activeByID = new Map(connectionStates.map(state => [state.provider.id, state]))
     const facts: NativeCatalogModelFacts[] = []
+    const officialIDs = new Set<string>()
     const unavailableModels: Record<string, { reason: string; until: number }> = {}
     const sources: Record<string, readonly string[]> = {}
     const transportModelIDs: Record<string, string> = {}
@@ -94,18 +101,36 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const liveRecord = live?.models.get(model.modelID)
       if (live?.authoritative && !liveRecord) continue
       const modelRef = { providerID: model.providerID, id: model.id }
-      const published = publishedModels.get(`${model.providerID}/${model.id}`)
+      const state = activeByID.get(model.providerID)
+      const official = officialOpenAIResponses(state?.provider, model)
+      if (official) officialIDs.add(model.id)
+      const oauth = model.providerID === "openai" && state?.provider.integrationID === "openai" &&
+        state.connection?.type === "credential" && state.connection.method === "oauth"
+      const { referencePrice: publishedReference, ...metadata } = publishedModels.get(`${model.providerID}/${model.id}`) ?? {}
+      const publishedMetadata = metadata.source && !(oauth && !official)
+        ? { ...metadata, source: metadata.source }
+        : undefined
+      const published = oauth && publishedMetadata
+        ? { ...publishedMetadata, inputPricePerMillion: undefined, outputPricePerMillion: undefined }
+        : publishedMetadata
       const metadataPrice = published?.inputPricePerMillion !== undefined && published.outputPricePerMillion !== undefined
         ? { inputPerMillion: published.inputPricePerMillion, outputPerMillion: published.outputPricePerMillion, source: published.source }
         : undefined
-      const researchedPrice = knowledgeStore.readPrice(modelRef)
-      const publishedPrice = researchedPrice ?? metadataPrice
-      const price = researchedPrice ? { source: "provider" as const, verified: true }
-        : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
-      const fact = nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
+      // Historical research cards lack a transport binding; never use them for billing.
+      const own = resolveNativePriceSource(model, options)
+      const fact = oauth ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
+        : metadataPrice ? nativeModelFacts(model, "models.dev", true, liveRecord?.contextLength, metadataPrice)
+          : nativeModelFacts(model, own.source, own.verified, liveRecord?.contextLength)
+      const referencePrice = (!oauth || official)
+        ? (official ? publishedReference : undefined) ?? registryPrice(priceRegistry, model, state?.provider)
+        : undefined
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
-      const enriched = published ? { ...fact, published } : fact
+      const referencePriceUnknownReason = oauth && !official
+        ? "Effective OpenAI OAuth transport does not match the official exact model"
+        : "No complete exact-model public rates for the verified transport in the available sources"
+      const enriched = { ...fact, ...(published ? { published } : {}),
+        ...(referencePrice ? { referencePrice } : { referencePriceUnknownReason }) }
       facts.push(policy ? { ...enriched, available: false } : enriched)
       const key = `${model.providerID}/${model.id}`
       transportModelIDs[key] = model.modelID
@@ -124,9 +149,9 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       unregisteredLiveModels,
       unavailableProviders,
       unavailableModels,
-      ...(maintenance ? { maintenance: { queued: maintenance.filter((item) => item.status === "queued").length, paused: maintenance.filter((item) => item.status === "paused").length, running: maintenance.filter((item) => item.status === "running").length, completed: maintenance.filter((item) => item.status === "completed").length, failed: maintenance.filter((item) => item.status === "failed").length, pauseReasons: [...new Set(maintenance.filter((item) => item.status === "paused").map((item) => item.reason ?? "unknown"))] } } : {}),
+      ...(maintenance ? { maintenance: { covered: maintenance.filter(item => item.status === "covered").length, queued: maintenance.filter((item) => item.status === "queued").length, paused: maintenance.filter((item) => item.status === "paused").length, running: maintenance.filter((item) => item.status === "running").length, completed: maintenance.filter((item) => item.status === "completed").length, failed: maintenance.filter((item) => item.status === "failed").length, pauseReasons: [...new Set(maintenance.filter((item) => item.status === "paused").map((item) => item.reason ?? "unknown"))] } } : {}),
     }
-    return snapshot
+    return { snapshot, officialIDs, connection: connectionStates.find(item => item.provider.id === "openai")?.connection }
   }
 
   function collectUnregisteredLiveModels(
@@ -151,12 +176,13 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     }
     const generation = pendingGeneration
     const pending = refreshPromise
-    let snapshot: NativeCatalogSnapshot
+    let observed: Awaited<ReturnType<typeof refreshSnapshot>>
     try {
-      snapshot = await pending
+      observed = await pending
     } finally {
       if (refreshPromise === pending) refreshPromise = undefined
     }
+    const { snapshot } = observed
     const current = await connectedNativeProviders({
       context: options.context,
       toggles: () => options.readToggles?.() ?? controlStores.readProviderToggles(),
@@ -165,11 +191,25 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       publicModels: snapshot.models.filter((model) => model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0),
     })
     const allowed = new Set(current.providers.map((provider) => provider.id))
+    // Admission above waited on other providers. Revalidate official Responses
+    // references if inventory or the active connection changed meanwhile.
+    const stableIDs = new Set<string>()
+    if (observed.officialIDs.size) {
+      const latest = (await options.context.model.list()).data
+      const provider = current.providers.find(item => item.id === "openai")
+      const connection = await options.context.integration.connection.active("openai")
+      for (const model of latest) {
+        if (!sameOpenAIConnection(observed.connection, connection) || !model.enabled || model.status === "deprecated" ||
+          !officialOpenAIResponses(provider, model)) continue
+        stableIDs.add(model.id)
+      }
+    }
     const filterKeys = <T>(records: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(records).filter(([key]) => allowed.has(key.split("/")[0])))
     const visible: NativeCatalogSnapshot = {
       ...snapshot,
       connectedProviders: snapshot.connectedProviders.filter((id) => allowed.has(id)),
-      models: snapshot.models.filter((model) => allowed.has(model.providerID) && (!current.publicOnlyProviders.includes(model.providerID) || model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0)),
+      models: snapshot.models.filter((model) => allowed.has(model.providerID) && (!current.publicOnlyProviders.includes(model.providerID) || model.inputPricePerMillion === 0 && model.outputPricePerMillion === 0))
+        .filter(model => model.providerID !== "openai" || !observed.officialIDs.has(model.id) || stableIDs.has(model.id)),
       sources: filterKeys(snapshot.sources),
       transportModelIDs: filterKeys(snapshot.transportModelIDs),
       unregisteredLiveModels: filterKeys(snapshot.unregisteredLiveModels),

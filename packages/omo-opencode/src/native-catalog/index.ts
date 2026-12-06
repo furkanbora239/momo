@@ -13,7 +13,7 @@ export { createJobClassificationStore } from "./job-classification-store"
 export type { JobClassDefinitions, JobClassificationInput, JobClassificationProfile, JobClassificationResult, JobClassificationUsageReceipt } from "./job-classification-types"
 export { captureJobClassificationUsage } from "./job-classification-usage"
 
-export { createNativePublishedModelReader } from "./published-models"
+export { createNativePublishedModelReader, sharedPublishedModelReader } from "./published-models"
 export type { NativePublishedModel } from "./published-models"
 
 export { ModelCardSchema, ModelCatalogSchema, SharedModelCatalogSchema, parseModelCatalog, readBundledModelKnowledge } from "./model-cards"
@@ -21,4 +21,4 @@ export type { ModelCard, ModelCatalog } from "./model-cards"
 export { createModelCardContribution, validateModelCardContributionFile, exportModelCardContributionFile } from "./model-card-export"
 
 export { hasUsableModelKnowledge } from "./knowledge-facts"
-export { createNativeResearchDiscovery, isAutomaticResearchExecutor } from "./research-discovery"
+export { createNativeResearchDiscovery, hasPublishedDescription, isAutomaticResearchExecutor, rankedResearchExecutors } from "./research-discovery"

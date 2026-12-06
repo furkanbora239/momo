@@ -2,6 +2,8 @@
 import { jevInputPricePerMillion, type JevClientDeps } from "@oh-my-opencode/decision-core"
 import type { NativeJevBillingBinding } from "./types"
 
+export const openAIDecisionBinding = { model: "gpt-6-luna", endpoint: "https://api.openai.com/v1/decisions" } as const
+
 export function nativeJevBillingBinding(deps: Pick<JevClientDeps, "model" | "baseUrl">): NativeJevBillingBinding {
   return { model: deps.model ?? "jev-1.13", endpoint: `${(deps.baseUrl ?? "https://opencode.ai/zen/v1").replace(/\/+$/, "")}/systemone` }
 }

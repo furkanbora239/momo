@@ -88,16 +88,16 @@ test("restart keeps maintenance interrupted for the idle queue and rechecks acti
 })
 
 
-test("pending foreground caller selection blocks maintenance until selection is resolved", async () => {
+test("foreground execution blocks research but parking the caller selection releases it", async () => {
   const h = createHarness()
   const foreground = await h.engine.create({ prompt: "foreground", callerSessionID: "root" })
-  await h.repository.save({ ...foreground, state: "awaiting_selection" })
   h.router.bindResearch = async (input, model) => ({ kind: "selected", decisionId: input.decisionId!, role: "catalog-researcher", model })
   const maintenance = await h.engine.createResearch({ prompt: "research", callerSessionID: "root", sourceDecisionID: "origin", executor })
   expect(maintenance.state).toBe("queued")
   expect(h.runtime.starts).toHaveLength(1)
-  await h.repository.save({ ...foreground, state: "cancelled" })
-  await h.engine.reconcile()
+  await h.repository.save({ ...foreground, state: "awaiting_selection", sessionID: undefined })
+  await h.engine.pump()
+  expect((await h.repository.get(foreground.id))?.state).toBe("awaiting_selection")
   expect((await h.repository.get(maintenance.id))?.state).toBe("running")
   expect(h.runtime.starts).toHaveLength(2)
 })

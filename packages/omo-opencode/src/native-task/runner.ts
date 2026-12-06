@@ -1,3 +1,4 @@
+import { workerRetryDeadline } from "./worker-continuity"
 import { errorText } from "./lifecycle"
 import type { NativeTask, NativeTaskRepository, NativeTaskRuntime } from "./types"
 
@@ -30,7 +31,7 @@ export async function runNativeTask(
     return
   }
   task.state = "running"
-  task.attempts += 1
+  if (task.replacementStart !== "pending" || task.attempts < 2) task.attempts += 1
   task.lastActivityAt = deps.now()
   task.startedAt ??= deps.now()
   await deps.save(task)
@@ -42,16 +43,32 @@ export async function runNativeTask(
         parentSessionID: task.parentSessionID,
         role: task.role,
         model: task.model,
+        variant: task.variant,
+        ...(task.failedWorkerAttempt ? { replacement: true as const } : {}),
       })
       task.sessionID = session.sessionID
       await deps.save(task)
+      if (task.replacementStart !== "pending") {
+        await deps.onAllocated(task)
+        await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
+        return
+      }
+    }
+    if (task.replacementStart === "pending") {
+      const deadlineAt = workerRetryDeadline(task.workerRetryAt)
       await deps.onAllocated(task)
-      await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task) })
+      if (task.dispatchStatus !== "recorded") throw new Error("Replacement dispatch could not be recorded. Review provider availability before continuing.")
+      if (deadlineAt !== undefined && deps.now() >= deadlineAt) throw new Error("The provider retry window expired before launch. Check availability before creating another task.")
+      task.replacementStart = "issued"
+      task.workerRetryAt = undefined
+      await deps.save(task)
+      await deps.runtime.start({ sessionID: task.sessionID, prompt: buildTaskPrompt(task), deadlineAt })
       return
     }
     await deps.onResume(task)
   } catch (error) {
     task.error = errorText(error)
+    task.workerRetryAt = undefined
     if (task.answerStatus === "pending") task.state = "waiting_question"
     else if (task.parentWakeMessage !== undefined) task.state = "waiting_children"
     else {
@@ -65,6 +82,14 @@ export async function runNativeTask(
 
 function buildTaskPrompt(task: NativeTask): string {
   const sections = [task.prompt]
+  if (task.objectiveContext !== undefined && task.kind === "task") {
+    const objective = task.objectiveContext
+    sections.push(`Root objective capsule:\n${objective.text.slice(0, 1200)}`)
+    if (objective.constraints.length) sections.push(`Inherited constraints:\n${objective.constraints.slice(0, 8).map((item) => item.slice(0, 500)).join("\n")}`)
+    if (objective.options.length) sections.push(`Available options (not requirements):\n${objective.options.slice(0, 8).map((item) => item.slice(0, 500)).join("\n")}`)
+    const relevant = task.criterionIDs === undefined ? objective.criteria : objective.criteria.filter((criterion) => task.criterionIDs?.includes(criterion.id))
+    if (relevant.length) sections.push(`Relevant criteria:\n${relevant.map((criterion) => `${criterion.id}: ${criterion.text}`).join("\n")}`)
+  }
   if (task.scope !== undefined) sections.push(`Scope:\n${task.scope}`)
   if (task.acceptance !== undefined) sections.push(`Acceptance criteria:\n${task.acceptance}`)
   if (task.kind === "consultation") sections.push("Provide concise advice. Do not execute the requested work.")
