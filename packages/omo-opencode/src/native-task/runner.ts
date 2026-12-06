@@ -4,6 +4,13 @@ import { applyRoute, releaseUnstartedSession } from "./guards"
 import { NativeAssessedTransportError } from "../native-routing"
 import type { NativeTask, NativeTaskRepository, NativeTaskRouter, NativeTaskRuntime } from "./types"
 
+// A returned start() only initiates an async request. Missing old markers and
+// a crash with a send in flight both require positive backend evidence.
+export async function confirmOriginalSubmission(task: NativeTask, runtime: NativeTaskRuntime): Promise<void> {
+  if (!await runtime.hasOriginalPrompt?.(task)) throw new Error("Initial prompt submission is unconfirmed. Inspect the session before creating another task.")
+  task.firstPrompt = "submitted"
+}
+
 export async function runNativeTask(
   task: NativeTask,
   deps: {
@@ -89,8 +96,7 @@ export async function runNativeTask(
       return
     }
     if (deps.requireDispatchReceipt && !task.failedWorkerAttempt && task.firstPrompt !== "submitted") {
-      if (!await deps.runtime.hasOriginalPrompt?.(task)) throw new Error("Initial prompt submission is unconfirmed. Inspect the session before creating another task.")
-      task.firstPrompt = "submitted"
+      await confirmOriginalSubmission(task, deps.runtime)
       await deps.save(task)
     }
     await deps.onResume(task)

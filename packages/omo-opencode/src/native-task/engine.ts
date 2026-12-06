@@ -13,7 +13,7 @@ import type {
 import { signalTaskChildrenDone } from "./events"
 import { markNativeExecutionFailurePending, observeNativeExecutionFailure } from "./failure-observation"
 import { errorText, isTerminal } from "./lifecycle"
-import { runNativeTask } from "./runner"
+import { confirmOriginalSubmission, runNativeTask } from "./runner"
 import { createNativeTaskControls } from "./task-controls"
 import { createWorkerContinuity } from "./worker-continuity"
 import { createNativeTaskLifecycle } from "./task-lifecycle"
@@ -366,6 +366,19 @@ export function createNativeTaskEngine(options: NativeTaskEngineOptions) {
     await withTaskLock(taskID, async () => {
       const task = await get(taskID)
       if (task.state !== "queued" || task.decisionId === undefined) return
+      // Resolve an ambiguous send before revalidation can rewrite its decision
+      // or offer reselection. Never treat that session as an empty allocation.
+      if (options.router.recordDispatch && task.sessionID && !task.failedWorkerAttempt && task.firstPrompt !== "ready" && task.firstPrompt !== "submitted") {
+        try { await confirmOriginalSubmission(task, options.runtime) } catch (error) {
+          task.state = "failed"
+          task.result = task.error = errorText(error)
+          if (task.dispatchStatus !== "recorded") task.dispatchStatus = "launch_denied"
+          task.delivery = { status: "pending", attempts: 0 }
+          await save(task)
+          return
+        }
+        await save(task)
+      }
       const result = await options.router.revalidateSelected?.(task.decisionId, task.parentSessionID)
       if (result === undefined) { valid = true; return }
       if (result.kind === "selected" && result.role === task.role && sameModel(result.model, task.model) && result.model.variant === task.model?.variant) {

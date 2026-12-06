@@ -67,7 +67,7 @@ test("restart cannot backfill a launch receipt and resume a never-admitted initi
   expect(writes).toBe(0)
 })
 
-test.each(["ready", "sending", "submitted-at-backend", "historic-empty", "historic-recorded", "denied-ready"] as const)(
+test.each(["ready", "sending", "submitted-at-backend", "historic-empty", "historic-recorded", "denied-uncertain", "denied-ready"] as const)(
   "restart resolves original prompt boundary: %s", async scenario => {
     const h = createHarness()
     const prompts: string[] = []
@@ -82,7 +82,7 @@ test.each(["ready", "sending", "submitted-at-backend", "historic-empty", "histor
     const historic = scenario.startsWith("historic")
     await h.repository.save({ ...task, firstPrompt: historic ? undefined : scenario.endsWith("ready") ? "ready" : "sending",
       dispatchStatus: scenario === "historic-empty" ? "pending" : "recorded" })
-    if (scenario === "denied-ready") router.revalidateSelected = async () => ({ kind: "awaiting_selection", decisionId: task.decisionId!, candidates: [], reason: "role no longer registered" })
+    if (scenario.startsWith("denied-")) router.revalidateSelected = async () => ({ kind: "awaiting_selection", decisionId: task.decisionId!, candidates: [], reason: "role no longer registered" })
     const restarted = createNativeTaskEngine(options)
     await restarted.reconcile()
     const recovered = await restarted.status(task.id, "root")
