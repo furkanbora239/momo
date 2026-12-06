@@ -16,19 +16,22 @@ if(process.argv.includes("--self-test")) {
   new Bun.Transpiler({loader:"js"}).transformSync(fixture("/built/index.js","http://127.0.0.1:1234","/isolated/models.json"))
   const stage=(state:Row,questions:JevRequest["questions"]):JevRequest=>({state:JSON.stringify(state),questions})
   const stages=[stage({brief:{prompt:"CODE"}},{jobClass:{criteria:{coding:"code"}}}),stage({jobClass:"coding",roles:[{role:"worker"}]},{role:{criteria:{worker:"worker"}}}),stage({jobClass:"coding"},{candidate:{criteria:{"worker|class-workers/coding-a":"{}"}}})]
-  assertRouting([...stages,...stages],["coding-a","research-a"])
-  assert.throws(()=>assertRouting([...stages,{...stages[0]!,state:'{"models":["coding-a"]}'},...stages.slice(1)],["coding-a"]),/leaked/)
+  const topology = stage({brief:{prompt:"CODE"}},{topology:{criteria:{direct:"worker",department:"lead"}}})
+  assertRouting([topology,...stages],["coding-a"],true)
+  assertRouting([stages[0]!,stage({jobClass:"research"},{role:{criteria:{executor:"lead"}}}),stage({jobClass:"research"},{candidate:{criteria:{"executor|class-workers/research-a":"{}"}}})],["research-a"],false)
+  assert.throws(()=>assertRouting([topology,...stages],["coding-a"],false))
+  assert.throws(()=>assertRouting([{...topology,state:'{"models":["coding-a"]}'},...stages],["coding-a"],true),/leaked/)
   console.log("job classification fixture self-test passed; no native process started");process.exit(0)
 }
 const binary=process.env.MOMO_NATIVE_OPENCODE_BIN
 assert(binary&&isAbsolute(binary)&&existsSync(binary),"Set absolute MOMO_NATIVE_OPENCODE_BIN to real native executable")
-const entry=join(worktree,"dist/index.js");assert(existsSync(entry),"Freshly build the plugin before native QA")
+const entry=join(process.env.MOMO_NATIVE_BUNDLE_DIR??join(worktree,"dist"),"index.js");assert(existsSync(entry),"Freshly build the plugin before native QA")
 await mkdir(evidence,{recursive:true})
 const qa=await harness(binary,evidence), modelFile=join(qa.root,"models.json"), requests:JevRequest[]=[], executions:Row[]=[], sourceRequests:Row[]=[]
 let models=[{id:"coding-a",context:32000},{id:"research-a",context:32000}], mockError:string|undefined
 const classification=()=>requests.filter(row=>Array.isArray((JSON.parse(row.state) as Row).models))
 const classifiedIDs=(body:JevRequest)=>((JSON.parse(body.state) as {models:{model:{id:string}}[]}).models.map(row=>row.model.id))
-const server=Bun.serve({port:0,async fetch(request){
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(request){
   try {
     const path=new URL(request.url).pathname
     if(path.endsWith("/models")){sourceRequests.push({path,at:Date.now()});return Response.json({data:models.map(model=>({id:model.id,object:"model"}))})}
@@ -45,13 +48,13 @@ const server=Bun.serve({port:0,async fetch(request){
     executions.push({path,model:body.model,text})
     const marker=text.includes("TASK_CODE_SECOND_PROJECT")?"TASK_CODE_SECOND_PROJECT":text.includes("TASK_RESEARCH")?"TASK_RESEARCH":"TASK_CODE"
     const call=!worker&&!messages.some(message=>message.role==="tool")&&(body.tools as {function?:{name?:string}}[]|undefined)?.some(tool=>tool.function?.name==="execute")
-    const delta=call?{tool_calls:[{index:0,id:"call_"+crypto.randomUUID().replaceAll("-",""),type:"function",function:{name:"execute",arguments:JSON.stringify({code:`return JSON.parse(await tools.momo_task({action:'create',prompt:'${marker}_CHILD'}))`})}}]}:{content:worker?"CLASS_WORK_COMPLETE":"CLASS_ROOT_COMPLETE"}
+    const delta=call?{tool_calls:[{index:0,id:"call_"+crypto.randomUUID().replaceAll("-",""),type:"function",function:{name:"execute",arguments:JSON.stringify({code:`return JSON.parse(await tools.momo_task({action:'create',prompt:'${marker}_CHILD'${marker==='TASK_RESEARCH'?",topology:'department'":''}}))`})}}]}:{content:worker?"CLASS_WORK_COMPLETE":"CLASS_ROOT_COMPLETE"}
     const chunk=(value:unknown,finish:unknown)=>({id:"class-qa",object:"chat.completion.chunk",created:1,model:body.model,choices:[{index:0,delta:value,finish_reason:finish}]})
     return new Response(`data: ${JSON.stringify(chunk(delta,null))}\n\ndata: ${JSON.stringify(chunk({},call?"tool_calls":"stop"))}\n\ndata: [DONE]\n\n`,{headers:{"content-type":"text/event-stream"}})
   } catch(error){mockError=String(error);return Response.json({error:mockError},{status:500})}
 }})
 async function sourceHashes() {
-  const paths = new Set(["dist/index.js", "packages/omo-opencode/src/config/schema/catalog.ts",
+  const paths = new Set([ "packages/omo-opencode/src/config/schema/catalog.ts",
     ...["momo-native-job-classification.ts", "momo-native-job-classification-fixture.ts", "momo-native-job-classification-harness.ts"].map(path => "script/qa/" + path)])
   for (const module of ["native-catalog", "native-routing", "native-runtime", "native-task"]) {
     const prefix = "packages/omo-opencode/src/" + module + "/"
@@ -69,6 +72,12 @@ try {
   const source=fixture(entry,`http://127.0.0.1:${server.port}`,modelFile);await writeFile(join(qa.plugin,"index.js"),source);await writeFile(join(evidence,"fixture.js"),source)
   await writeFile(join(qa.env.HOME!,".omo/provider-toggles.json"),JSON.stringify({version:1,disabled:["class-passive"],updatedAt:new Date().toISOString()}))
   async function pool(){await writeFile(join(qa.env.HOME!,".omo/model-pool.json"),JSON.stringify({version:1,allowed:[...models.map(row=>({providerID:"class-workers",modelID:row.id})),{providerID:"class-passive",modelID:"passive-model"}],updatedAt:new Date().toISOString()}))}
+  // Supply descriptions for the default metadata-first research gate without external traffic.
+  const cache=join(qa.env.HOME!,".omo/native")
+  await mkdir(cache,{recursive:true})
+  await writeFile(join(cache,"published-models.json"),JSON.stringify({fetchedAt:Date.now(),payload:{"class-workers":{
+    api:`http://127.0.0.1:${server.port}/class-workers/v1`,models:Object.fromEntries(["coding-a","research-a","coding-b"].map(id=>[id,{id,description:`Fixture model for ${id.split("-")[0]} work.`}]))
+  }}}))
   await pool()
   await writeFile(join(qa.project,".omo/omo.jsonc"),JSON.stringify({"[opencode]":{catalog:{job_classes:[{id:"coding",description:"Implement and debug software"},{id:"research",description:"Find and verify information"}]},manager:{jev:{provider_id:"class-manager",base_url:`http://127.0.0.1:${server.port}/jev/v1`,max_attempts:1,budget:{monthly_cap_usd:2,warn_at_usd:1.5}}}}}))
   await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!,"opencode.json"),JSON.stringify({plugins:[`file:${qa.plugin}`],model:"class-root/root",agent:"momo-orchestrator"}))
@@ -83,6 +92,7 @@ try {
   await persisted("coding-a",32000);await persisted("research-a",32000)
   result.initialSourceFacts=(JSON.parse(classification()[0]!.state) as Row).models
   async function runTask(marker:string,directory=qa.project){
+    const start=requests.length
     const session=await client.session.create({location:{directory},agent:"momo-orchestrator",model:{providerID:"class-root",id:"root"}})
     await client.session.prompt({sessionID:session.id,text:marker})
     await until(async()=>{
@@ -90,9 +100,10 @@ try {
       return (((response as {output?:unknown}).output??response) as {tasks:Row[]}).tasks
     },rows=>rows.some(row=>row.prompt===marker+"_CHILD"&&row.state==="succeeded"),marker+" child success",45000)
     await client.session.wait({sessionID:session.id})
+    assertRouting(requests.slice(start),models.map(row=>row.id),marker!=="TASK_RESEARCH")
   }
   for(const marker of ["TASK_CODE","TASK_RESEARCH"]) await runTask(marker)
-  const routing=requests.filter(row=>!Array.isArray((JSON.parse(row.state) as Row).models));assertRouting(routing,models.map(row=>row.id))
+  const routing=requests.filter(row=>!Array.isArray((JSON.parse(row.state) as Row).models))
   assert(executions.some(row=>row.model==="coding-a")&&executions.some(row=>row.model==="research-a"),"Selected class workers did not execute")
   assert.equal(classification().length,1,"Tasks reclassified unchanged catalog")
   await qa.stop();const beforeRestart=classification().length;client=await qa.start();await Bun.sleep(1500)
@@ -104,9 +115,7 @@ try {
   client=await qa.start(secondProject)
   const secondRoot=join(qa.env.HOME!,".omo/native/projects",createHash("sha256").update(secondProject).digest("hex").slice(0,24))
   await until(async()=>{try{return JSON.parse(await readFile(join(secondRoot,"job-classification-maintenance.json"),"utf8")) as {entries:Row;batches:number}}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return undefined;throw error}},value=>value!==undefined&&Object.keys(value.entries).length===0,"second-project shared catalog cache")
-  const beforeSecondRouting=requests.length
   await runTask("TASK_CODE_SECOND_PROJECT",secondProject)
-  assertRouting(requests.slice(beforeSecondRouting),models.map(row=>row.id),1)
   assert.equal(classification().length,beforeRestart,"Second project reclassified unchanged catalog")
   assert(!existsSync(join(secondRoot,"job-classifications.json")),"Shared cache read imported another project's receipt snapshot")
   const secondLedger=join(secondRoot,"routing-ledger.jsonl")

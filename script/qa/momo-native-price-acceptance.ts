@@ -28,7 +28,7 @@ const deliveryFaultLog = path.join(root, "delivery-faults.jsonl")
 const denialLog = path.join(root, "permission-denial.jsonl")
 const setupLog = path.join(root, "plugin-setup.jsonl")
 const knowledgePath = path.join(qaHome, ".omo/native/catalog-knowledge.json")
-const modelSource = "https://fixture.example/models/momo-free/pricing"
+const modelSource = "https://fixture.example/models/momo-free"
 const deniedMarker = path.join(root, "no-user-config-write")
 const untrustedToolMarker = path.join(root, "untrusted-tool-calls")
 const fakeProviderID = "momo-price-qa"
@@ -199,7 +199,7 @@ async function startFixtures(): Promise<void> {
     } else if (lastRole === "user" && userText.includes("MOMO_UNKNOWN_POLICY_PROBE")) {
       toolCall = { name: "execute", arguments: { code: 'const observations=[]; try { await tools.external_operate({}); observations.push("native:ran") } catch { observations.push("native:blocked") } try { await tools.mcp__external__operate({}); observations.push("canonical:ran") } catch { observations.push("canonical:blocked") } return observations.join(",")' } }
     } else if (lastRole === "user" && userText.includes("MOMO_PRICE_RESEARCH")) {
-      toolCall = { name: "momo_catalog_enrich", arguments: { providerID: fakeProviderID, id: freeID, summary: "Fixture source-backed model profile", sources: [modelSource], price: { currency: "USD", inputPerMillion: 0, outputPerMillion: 0, source: modelSource } } }
+      toolCall = { name: "momo_catalog_enrich", arguments: { providerID: fakeProviderID, id: freeID, summary: "Fixture source-backed model profile", sources: [modelSource] } }
     } else if (lastRole === "user" && userText.includes("MOMO_PRICE_ROUTE")) {
       toolCall = { name: "execute", arguments: { code: `return await tools.momo_task({action:"create",prompt:"MOMO_PRICE_WORKER_TASK",waitMs:60000})` } }
     }
@@ -284,6 +284,10 @@ async function main(): Promise<void> {
   await mkdir(pluginDir, { recursive: true })
   const pluginShim = path.join(pluginDir, "index.ts")
   await writeFile(path.join(pluginDir, "package.json"), JSON.stringify({ name: "momo-price-qa", type: "module", exports: { ".": "./index.ts" } }), { mode: 0o600 })
+  await mkdir(path.join(qaHome, ".omo/native"), { recursive: true })
+  await writeFile(path.join(qaHome, ".omo/native/published-models.json"), JSON.stringify({ fetchedAt: Date.now(), payload: {
+    [fakeProviderID]: { id: fakeProviderID, api: `http://127.0.0.1:${modelPort}/v1`, npm: "@ai-sdk/openai-compatible", models: { [freeID]: { id: freeID, cost: { input: 0, output: 0 } } } },
+  } }), { mode: 0o600 })
   await writeFile(pluginShim, [
     `import momo from ${JSON.stringify(pluginEntry)}`,
     'import { appendFileSync } from "node:fs"',
@@ -331,12 +335,12 @@ async function main(): Promise<void> {
   await waitForService(client, root)
 
   const research = await client.session.create({ location: { directory: root }, agent: "momo-catalog-researcher", model: { providerID: fakeProviderID, id: paidID } })
-  await client.session.prompt({ sessionID: research.id, text: `Store published pricing evidence: MOMO_PRICE_RESEARCH ${fakeProviderID}/${freeID}` })
+  await client.session.prompt({ sessionID: research.id, text: `Store sourced model context: MOMO_PRICE_RESEARCH ${fakeProviderID}/${freeID}` })
   await client.session.wait({ sessionID: research.id })
   const persistedProfile = JSON.parse(await readFile(knowledgePath, "utf8")) as { entries?: Record<string, RecordValue> }
   const priceProfile = persistedProfile.entries?.[`${fakeProviderID}/${freeID}`]
-  if (!priceProfile || JSON.stringify(priceProfile.price) !== JSON.stringify({ currency: "USD", inputPerMillion: 0, outputPerMillion: 0, source: modelSource })) {
-    throw new Error(`Actual momo_catalog_enrich did not persist the expected source-backed free claim: ${JSON.stringify(priceProfile)}`)
+  if (!priceProfile || priceProfile.price !== undefined || priceProfile.summary !== "Fixture source-backed model profile") {
+    throw new Error(`Actual momo_catalog_enrich did not persist the expected source-backed description: ${JSON.stringify(priceProfile)}`)
   }
 
   const rootSession = await client.session.create({ location: { directory: root }, agent: "momo-orchestrator", model: { providerID: fakeProviderID, id: paidID } })
@@ -366,7 +370,7 @@ async function main(): Promise<void> {
   const jevFree = factFor(freeID)
   const jevPaid = factFor(paidID)
   const jevUnknown = factFor(unknownID)
-  if (JSON.stringify(jevFree.pricesPerMillion) !== JSON.stringify({ input: 0, output: 0 }) || jevFree.priceCurrency !== "USD" || jevFree.priceOrigin !== modelSource) throw new Error(`Jev did not receive the cited free USD price: ${JSON.stringify(jevFree)}`)
+  if (JSON.stringify(jevFree.pricesPerMillion) !== JSON.stringify({ input: 0, output: 0 }) || jevFree.priceCurrency !== "USD" || jevFree.priceOrigin !== "https://models.dev/api.json") throw new Error(`Jev did not receive the cited free USD price: ${JSON.stringify(jevFree)}`)
   if (JSON.stringify(jevPaid.pricesPerMillion) !== JSON.stringify({ input: 0.2, output: 0.4 }) || jevPaid.priceCurrency !== "USD") throw new Error(`Jev did not retain the positive SDK price: ${JSON.stringify(jevPaid)}`)
   if (JSON.stringify(jevUnknown.pricesPerMillion) !== JSON.stringify({ input: "unknown", output: "unknown" }) || jevUnknown.priceCurrency !== "unknown") throw new Error(`Jev inferred free from an unproven SDK zero: ${JSON.stringify(jevUnknown)}`)
   const modelRows = (await readFile(modelLog, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as ModelRequest)
@@ -430,7 +434,7 @@ async function main(): Promise<void> {
     ...(lifecycle ? { lifecycle } : {}),
     opencodeVersion: version,
     pluginEntry,
-    priceClaimPersistedBy: "momo_catalog_enrich",
+    priceSource: "https://models.dev/api.json",
     providerModelIdentity: `${fakeProviderID}/${freeID}`,
     sourceURL: modelSource,
     jevCandidateFacts: {

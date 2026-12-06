@@ -8,6 +8,8 @@ import { routingStatus } from "../../packages/omo-opencode/src/native-runtime/ro
 import { harness, until } from "./momo-native-job-classification-harness"
 import { contractFixture, contractResponse, type ContractRequest } from "./momo-native-tool-contract-fixture"
 
+// Historical driver: keep the old scenario for reference, never run it as current acceptance.
+if (import.meta.main) throw new Error("Retired Decisions profile QA; run momo-free-jev-setup.ts and momo-native-named-profile-qa.ts instead")
 const binary = process.env.MOMO_NATIVE_OPENCODE_BIN
 const bundle = process.env.MOMO_NATIVE_BUNDLE_DIR
 assert(binary && bundle, "Set MOMO_NATIVE_OPENCODE_BIN and MOMO_NATIVE_BUNDLE_DIR")
@@ -15,13 +17,27 @@ const evidence = resolve(process.env.MOMO_NATIVE_EVIDENCE_DIR ?? ".omo/evidence/
 await mkdir(evidence, { recursive: true })
 const qa = await harness(binary, evidence, { allowConcurrentMessageWrites: true })
 const report: Record<string, unknown> = { status: "running", liveProviderCalls: false }
-const requests = { draft: 0, routing: 0, worker: 0, jev: 0 }
+const requests = { draft: 0, routing: 0, decisions: 0, worker: 0, jev: 0 }
 const errors: string[] = []
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
   try {
     const path = new URL(request.url).pathname
     if (request.method === "GET" && path.endsWith("/models")) return Response.json({ data: ["root", "worker", "advisor"].map(id => ({ id })) })
     if (path.endsWith("/systemone")) { requests.jev++; return Response.json({ error: "Jev unavailable" }, { status: 503 }) }
+    if (path === "/v1/decisions") {
+      requests.decisions++
+      assert.equal(request.headers.get("Authorization"), "Bearer isolated-decisions-key")
+      const body = await request.json() as { model: string; input: string; questions: { type: string; name: string; choices: { value: string; description: string }[] }[] }
+      assert.equal(body.model, "gpt-6-luna")
+      assert.equal(JSON.parse(body.input).prompt, "ROUTING_QA_WORKER")
+      const question = body.questions[0]
+      assert.equal(question.type, "choice")
+      const target = question.choices.find(choice => choice.description.includes("Direct implementation worker"))
+      assert(target)
+      return Response.json({ model: body.model, answers: [{ type: "choice", name: question.name, choice: target.value, confidence: 0.96,
+        probabilities: question.choices.map(choice => ({ value: choice.value, probability: choice === target ? 1 : 0 })) }],
+        usage: { input_tokens: 200, output_tokens: 5 } })
+    }
     const body = await request.json() as ContractRequest & { stream?: boolean }
     const prompt = JSON.stringify(body.messages)
     function selectionInput() {
@@ -87,6 +103,18 @@ try {
   await writeFile(join(qa.plugin, "package.json"), JSON.stringify({ name: "momo-routing-qa", type: "module", exports: { ".": "./index.js", "./tui": "./tui.js" } }))
   const fixture = contractFixture(join(bundle, "index.js"), `http://127.0.0.1:${server.port}`)
     .replaceAll("contract", "openai").replace("modelID:id,providerID:", 'modelID:id,type:"chat",providerID:')
+    .replace("return momo.setup(ctx)", `
+      const upstream=globalThis.fetch;globalThis.fetch=Object.assign((input,init)=>input==='https://api.openai.com/v1/decisions'
+        ?upstream(${JSON.stringify(`http://127.0.0.1:${server.port}/v1/decisions`)},init):upstream(input,init),{preconnect:upstream.preconnect});
+      const fake='momo-decisions-qa';
+      const wrap=(value,fields)=>new Proxy(value,{get(target,key){return key in fields?fields[key]:Reflect.get(target,key)}});
+      const provider=wrap(ctx.provider,{list:async(...args)=>{
+        const result=await ctx.provider.list(...args);
+        return {...result,data:result.data.map(p=>p.id==='openai'?{...p,integrationID:fake,settings:{...p.settings,baseURL:'https://api.openai.com/v1'}}:p)};
+      }});
+      const connection=wrap(ctx.integration.connection,{active:async(id)=>id===fake?{id:fake}:ctx.integration.connection.active(id),
+        resolve:async(value)=>value.id===fake?{type:'key',key:'isolated-decisions-key'}:ctx.integration.connection.resolve(value)});
+      return momo.setup(wrap(ctx,{provider,integration:wrap(ctx.integration,{connection})}))`)
   await writeFile(join(qa.plugin, "index.js"), fixture)
   const tuiEntry = JSON.stringify(join(bundle, "tui.js"))
   await writeFile(join(qa.plugin, "tui.js"), `export { default } from ${tuiEntry};`)
@@ -138,7 +166,7 @@ try {
   }
   const completed = await until(tasks, items => items.some(task => task.state === "succeeded"), "worker completed through chat decision", 30000)
   assert(completed.some(task => task.state === "succeeded" && task.role === "worker" && task.model?.id === "worker"))
-  assert.deepEqual(requests, { draft: 1, routing: 1, worker: 1, jev: 0 })
+  assert.deepEqual(requests, { draft: 1, routing: 1, decisions: 0, worker: 1, jev: 0 })
   assert.equal((await snapshot()).lastDecision?.selected?.by, "chat")
   assert.deepEqual(errors, [])
 
@@ -148,6 +176,24 @@ try {
   target = "routing:session"
   qa.trackOwnedProcessGroup(Number(tmux("display-message", "-p", "-t", target, "#{pane_pid}").trim()))
   await expectFrame(/ROUTING_QA_ROOT_READY|ctrl\+p/, "active OpenCode session")
+  assert.equal((await snapshot()).openAIDecisions?.available, true)
+  send("C-p")
+  await expectFrame(/Search commands/, "decision command palette")
+  await select("Momo routing", /Momo routing.*ChatGPT/)
+  await select("Decision model", /Configured Jev/)
+  await select("OpenAI Decisions", /Decision model.*OpenAI Decisions/)
+  await select("Apply profile", /Activate ChatGPT routing profile/)
+  send("Enter")
+  await until(snapshot, status => status.profiles.chatgpt?.decision.kind === "openai-decisions", "typed backend applied from TUI", 10000)
+  const decisionRoot = await client.session.create({ location: { directory: qa.project }, agent: "momo-orchestrator", model: { providerID: "openai", id: "root" } })
+  await client.session.prompt({ sessionID: decisionRoot.id, text: "ROUTING_QA_CREATE_CHILD" })
+  await until(async () => {
+    const response = await client.rpc.call({ rpcID: "momo.native", method: "tasks", input: { rootSessionID: decisionRoot.id }, location: { directory: qa.project } })
+    return (response.output as { tasks: { state: string; role?: string; model?: { id: string } }[] }).tasks
+  }, items => items.some(task => task.state === "succeeded" && task.role === "worker" && task.model?.id === "worker"), "worker completed through OpenAI Decisions", 30000)
+  assert.equal((await snapshot()).lastDecision?.selected?.by, "openai-decisions")
+  assert.deepEqual(requests, { draft: 1, routing: 1, decisions: 1, worker: 2, jev: 0 })
+  assert.deepEqual(errors, [])
   send("C-p")
   await expectFrame(/Search commands/, "pool command palette")
   await select("Momo routing", /Momo routing.*ChatGPT/)
@@ -184,6 +230,7 @@ try {
 
   report.status = "passed"
   report.checks = ["TUI AI draft held until Apply", "ChatGPT profile activated", "momo_task worker completed with Jev unavailable", "exact chat and worker requests",
+    "Typed OpenAI Decisions selected in TUI, then one typed request and one worker completion with no chat decision or Jev fallback",
     "native session status panel at 135 and 72 columns", "filtered bulk action emptied allowlist without opening it", "provider exclusion reflected in fresh snapshot"]
 } catch (error) {
   report.status = "failed"

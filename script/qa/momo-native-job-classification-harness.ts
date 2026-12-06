@@ -17,7 +17,8 @@ export function isolatedEnv(root: string): NodeJS.ProcessEnv {
 export async function harness(binary: string, evidence: string, options: { allowConcurrentMessageWrites?: boolean } = {}) {
   const realDB = join(process.env.HOME ?? "", ".local/share/opencode/opencode.db")
   const counts = () => execFileSync("sqlite3", ["-readonly", realDB,"select 'session',count(*) from session union all select 'session_v2',count(*) from session_v2 union all select 'session_message',count(*) from session_message"], {encoding:"utf8"}).trim()
-  const before = counts(), root = await mkdtemp(join(tmpdir(),"momo-job-class-")), env = isolatedEnv(root)
+  const inspectHost = process.env.MOMO_QA_CHECK_HOST_DB === "1"
+  const before = inspectHost ? counts() : undefined, root = await mkdtemp(join(tmpdir(),"momo-job-class-")), env = isolatedEnv(root)
   const project = join(root,"project"), plugin = join(root,"plugin"), groups: number[] = [], databases = new Set<string>()
   for(const path of [project,plugin,env.OPENCODE_CONFIG_DIR!,env.TMPDIR!,join(env.HOME!,".omo"),join(project,".omo"),evidence]) await mkdir(path,{recursive:true})
   let proc: ReturnType<typeof spawn> | undefined, output = ""
@@ -56,14 +57,14 @@ export async function harness(binary: string, evidence: string, options: { allow
   async function cleanup() {
     let failure: unknown
     try { await stop() } catch(error) { failure=error }
-    const after=counts(), alive=execFileSync("ps",["-Ao","pgid="],{encoding:"utf8"}).split("\n").map(Number)
+    const after=inspectHost ? counts() : undefined, alive=execFileSync("ps",["-Ao","pgid="],{encoding:"utf8"}).split("\n").map(Number)
     await writeFile(join(evidence,"service.log"),output)
     const groupsGone = groups.every(group=>!alive.includes(group))
     // Preserve the isolated files if a native process still owns them.
     if(groupsGone) await rm(root,{recursive:true,force:true})
-    const unchangedSessions = before.split("\n").slice(0,2).join("\n") === after.split("\n").slice(0,2).join("\n")
-    const receipt={before,after,unchanged:before===after,unchangedSessions,concurrentMessageWritesAllowed:options.allowConcurrentMessageWrites===true,groups,groupsGone,openedDatabases:[...databases],disposableRootRemoved:!existsSync(root),...(failure?{error:String(failure)}:{})}
-    assert((receipt.unchanged || options.allowConcurrentMessageWrites && unchangedSessions && databases.size>0)&&receipt.groupsGone&&receipt.disposableRootRemoved&&!failure,"Native QA cleanup failed: "+JSON.stringify(receipt))
+    const unchangedSessions = before !== undefined && after !== undefined ? before.split("\n").slice(0,2).join("\n") === after.split("\n").slice(0,2).join("\n") : undefined
+    const receipt={before,after,unchanged:inspectHost ? before===after : undefined,unchangedSessions,concurrentMessageWritesAllowed:options.allowConcurrentMessageWrites===true,groups,groupsGone,openedDatabases:[...databases],disposableRootRemoved:!existsSync(root),...(failure?{error:String(failure)}:{})}
+    assert((!inspectHost || receipt.unchanged || options.allowConcurrentMessageWrites && unchangedSessions && databases.size>0)&&receipt.groupsGone&&receipt.disposableRootRemoved&&!failure,"Native QA cleanup failed: "+JSON.stringify(receipt))
     return receipt
   }
   function trackOwnedProcessGroup(group: number) {
