@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { createNativeJevBackend, NativeJevRequestError } from "./jev-adapter"
 import { createNativeRouter } from "./router"
-import type { NativeCandidate, NativeJevRequest, NativeLedgerRecord } from "./types"
+import { topologyFromFailure } from "./topology-failure"
+import type { NativeCandidate, NativeJevHttpAttempt, NativeJevRequest, NativeLedgerRecord } from "./types"
 import { NativeJevAdmissionError, type JevQuestionSet } from "@oh-my-opencode/decision-core"
 
 function request(models: number, roles = ["planner", "executor", "reviewer", "worker", "explore", "librarian", "research", "catalog-researcher"] as NativeCandidate["role"][]): NativeJevRequest {
@@ -41,6 +42,7 @@ describe("Jev choice boundary", () => {
     [53, undefined, "worker"],
     [53, ["worker", "explore", "librarian", "research", "catalog-researcher"], "worker"],
     [53, undefined, "planner"],
+    [255, ["worker"], "worker"],
     [256, ["worker"], "worker"],
     [65_026, ["worker"], "worker"],
   ] as const) {
@@ -52,6 +54,8 @@ describe("Jev choice boundary", () => {
       expect(answer.model.id).toBe(`model-${target}`)
       expect(answer.role).toBe(selectedRole)
       expect(answer.lane).toBe(selectedRole === "planner" ? "department" : "direct")
+      expect(answer.confidence).toBe(0.99)
+      expect(answer.probabilities).toEqual({ [`${selectedRole}|fixture/model-${target}`]: 1 })
       expect(calls.flatMap(call => Object.keys(call.questions)).filter(name => name === "modelAdequacy")).toEqual(["modelAdequacy"])
       expect(answer.usage?.inputTokens).toBe(calls.length * 100)
       expect(answer.usage?.costUsd).toBeCloseTo(calls.length * 0.0000042)
@@ -81,8 +85,10 @@ describe("Jev choice boundary", () => {
         { target: 1, assessment: choice("adequate"), lowStage: "candidate", reason: "confidence" },
         { target: 0, assessment: choice("unknown"), reason: "adequacy is unknown", threshold: 0 },
         { target: 1, assessment: choice("inadequate"), reason: "adequacy is inadequate" },
+        { target: 1, assessment: choice("adequate", 0.99, { adequate: 0, unknown: 1 }), reason: "Contradictory" },
         { target: 1, assessment: choice("adequate", 0.99, { adequate: 0.1, unknown: 0.9 }), reason: "Contradictory" },
         { target: 1, assessment: choice("adequate", 0.99, { adequate: 0.2 }), reason: "malformed" },
+        { target: 1, assessment: choice("adequate", 0.99, { adequate: 0.9, foreign: 0.1 }), reason: "malformed" },
         { target: 1, assessment: null, reason: "transport error" },
         { target: 1, assessment: choice("adequate"), revoke: true, reason: "ineligible" },
         { target: 1, assessment: choice("adequate"), scriptError: true, reason: "transport error" },
@@ -107,6 +113,7 @@ describe("Jev choice boundary", () => {
         const row = JSON.parse(preference.criteria[target]!)
         expect(JSON.parse(calls.at(-1)!.state)).toEqual({ brief, selectedCandidate: row })
         expect(row.knowledge).toEqual(scenario.target === 0 ? "unknown" : expect.objectContaining({ summary: "supports scanned receipts" }))
+        if (scenario.target === 0) expect(JSON.parse(preference.criteria["worker|fixture/model-1"]!).knowledge.summary).toBe("supports scanned receipts")
         if (scenario.selected) expect(result).toMatchObject({ kind: "selected", role: "worker", model: { id: "model-1" }, topology: "direct" })
         else {
           expect(result.kind).toBe("awaiting_selection")
@@ -116,6 +123,52 @@ describe("Jev choice boundary", () => {
           if (scenario.revoke) expect(result.candidates.some(candidate => candidate.model.id === "model-1")).toBe(false)
         }
       }
+    })
+  }
+
+  for (const count of [255, 256]) {
+    test(`no adequacy call for an invalid finalist in a ${count}-candidate menu`, async () => {
+      const { backend, calls } = fixture("worker", 0, undefined, "candidate")
+      await expect(backend.choose(request(count, ["worker"]))).rejects.toThrow("malformed Jev candidate response")
+      expect(calls.flatMap(call => Object.keys(call.questions))).toEqual(count === 255 ? ["candidate"] : ["role", "group", "candidate"])
+    })
+
+    for (const sent of [false, true]) test(`${count} candidates: adequacy ${sent ? "transport loss" : "admission denial"} retains topology and audited usage`, async () => {
+      const stages: string[] = []
+      const recorded: NativeJevHttpAttempt[] = []
+      const backend = createNativeJevBackend({
+        session: "fixture", getApiKey: () => "fixture-key", maxAttempts: 1,
+        postJson: async (_url, _headers, body) => {
+          const [stage] = Object.keys((body as { questions: JevQuestionSet }).questions)
+          if (!stage) throw new Error("missing stage")
+          stages.push(stage)
+          if (stage === "modelAdequacy") throw new Error("fixture response lost after send")
+          const choice = stage === "role" ? "worker" : stage === "group" ? "group-0" : "worker|fixture/model-0"
+          return { status: 200, body: { answers: { [stage]: { type: "choice", choice, confidence: 0.9, probabilities: { [choice]: 1 } } }, usage: { input_tokens: 100, output_tokens: 5 } } }
+        },
+      })
+      const fixtureRequest = request(count, ["worker"])
+      const ranking = count === 255 ? ["candidate"] : ["role", "group", "candidate"]
+      let admissions = 0
+      let failure: unknown
+      try {
+        await backend.choose({ ...fixtureRequest, input: { ...fixtureRequest.input, parentRole: "orchestrator", topology: "direct" } }, {
+          beforeRequest: () => {
+            if (++admissions > ranking.length && !sent) throw new NativeJevAdmissionError("assessment denied")
+          },
+          recordAttempt: attempt => { recorded.push(attempt) },
+        })
+      } catch (error) { failure = error }
+      if (!(failure instanceof NativeJevRequestError)) throw new Error("expected audited adequacy failure")
+      expect(admissions).toBe(ranking.length + 1)
+      expect(stages).toEqual(sent ? [...ranking, "modelAdequacy"] : ranking)
+      expect(recorded).toHaveLength(stages.length)
+      expect(failure.attempts).toEqual(recorded)
+      expect(failure.admissionDenied).toBe(!sent)
+      expect(failure.usage?.inputTokens).toBe(ranking.length * 100)
+      if (sent) expect(failure.usage?.costUsd).toBeUndefined()
+      else expect(failure.usage?.costUsd).toBeCloseTo(ranking.length * 0.0000042, 12)
+      expect(topologyFromFailure(failure)).toMatchObject({ lane: "direct", confidence: 1 })
     })
   }
 

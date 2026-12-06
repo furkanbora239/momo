@@ -1,0 +1,42 @@
+import type { JevCallResult, JevQuestionSet } from "@oh-my-opencode/decision-core"
+import { hasValidProbabilityMass } from "./probability-mass"
+import type { NativeRouteInput } from "./types"
+
+export function validatedJevChoice(result: JevCallResult, name: string, criteria: Record<string, string>) {
+  const answer = result.answers[name]
+  if (!answer || answer.type !== "choice" || !Object.hasOwn(criteria, answer.choice) ||
+    !Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1 ||
+    !answer.probabilities || typeof answer.probabilities !== "object" || Array.isArray(answer.probabilities)) throw new Error(`malformed Jev ${name} response`)
+  const entries = Object.entries(answer.probabilities)
+  if (entries.length === 0 || entries.some(([entry, probability]) => !Object.hasOwn(criteria, entry) || !Number.isFinite(probability) || probability < 0 || probability > 1) ||
+    !Object.hasOwn(answer.probabilities, answer.choice) || !hasValidProbabilityMass(entries.map(([, probability]) => probability))) throw new Error(`malformed Jev ${name} response`)
+  return answer
+}
+
+export function nativeTaskBrief(input: NativeRouteInput) {
+  const { prompt, scope, acceptance, requiredContextLength, requiredCapabilities } = input
+  return { prompt, scope, acceptance, requiredContextLength, requiredCapabilities }
+}
+
+const adequacyCriteria = {
+  adequate: "The supplied evidence supports this model completing this specific task.",
+  inadequate: "The supplied evidence shows this model cannot complete this task.",
+  unknown: "Task-relevant evidence is insufficient.",
+}
+
+export const modelAdequacyQuestions = {
+  modelAdequacy: { type: "choice", criteria: adequacyCriteria,
+    instructions: "Assess only the selected model against this task and its role. Distinguish adequacy from preference. Pricing, similar names, and class recommendations do not establish ability. Benchmark observations are not verified runtime results; consider their task, harness and configuration applicability. If the supplied evidence does not support this specific task, choose unknown." },
+} satisfies JevQuestionSet
+
+export function validatedModelAdequacy(result: JevCallResult) {
+  const answer = validatedJevChoice(result, "modelAdequacy", adequacyCriteria)
+  // The wire client normalizes omitted confidence to zero. An affirmative
+  // verdict without confidence cannot authorize dispatch, even at a zero threshold.
+  if (answer.choice === "adequate" && answer.confidence === 0) throw new Error("Jev task adequacy has no affirmative confidence")
+  const probability = answer.probabilities[answer.choice]!
+  if (probability <= 0 || Object.values(answer.probabilities).some(value => value > probability)) {
+    throw new Error("Contradictory Jev task adequacy probabilities")
+  }
+  return { ...answer, choice: answer.choice as keyof typeof adequacyCriteria }
+}

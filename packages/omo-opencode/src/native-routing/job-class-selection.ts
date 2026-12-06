@@ -1,7 +1,8 @@
 // MODIFIED: momo job suitability is selected before native execution role and model.
 import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type { JobClassDefinitions, JobClassificationProfile } from "../native-catalog/job-classification-types"
-import { candidateCriteria, JEV_CHOICE_LIMIT, modelAdequacyQuestions, nativeRoleDescriptions, nativeTaskBrief, validatedJevChoice, validatedModelAdequacy } from "./jev-staged-selection"
+import { candidateCriteria, JEV_CHOICE_LIMIT, nativeRoleDescriptions } from "./jev-staged-selection"
+import { modelAdequacyQuestions, nativeTaskBrief, validatedJevChoice, validatedModelAdequacy } from "./jev-choice"
 import { allowedRoles } from "./role-policy"
 import type { NativeTopologyDecision } from "./topology-failure"
 import type { NativeCandidate, NativeJevAnswer, NativeJevRequest, NativeModelRef } from "./types"
