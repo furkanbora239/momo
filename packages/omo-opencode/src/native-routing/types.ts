@@ -53,6 +53,7 @@ export interface NativeModelFacts extends NativeModelRef {
   readonly canonical?: string
   readonly published?: NativePublishedModelMetadata
   readonly referencePrice?: import("../native-catalog/reference-prices").NativeReferencePrice
+  readonly sharedCatalog?: import("../native-catalog/shared-snapshot-facts").NativeSharedCatalogEvidence
   readonly available: boolean
   readonly priceSource?: "models.dev" | "opencode.model.list" | "provider" | "configuration" | "unknown"
   readonly priceCurrency?: "USD" | "unknown"

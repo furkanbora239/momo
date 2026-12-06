@@ -9,6 +9,7 @@ import { createNativeControlStores } from "./native-control-stores"
 import { createNativeLiveModelCache, fetchNativeLiveModels, type NativeLiveModel, type NativeLiveModelsResult } from "./live-models"
 import { nativeModelFacts, resolveNativePriceSource } from "./model-facts"
 import { registryPrice } from "./reference-prices"
+import { sharedSnapshotFacts } from "./shared-snapshot-facts"
 import { hasUsableModelKnowledge, hasVerifiedKnowledgeSource } from "./knowledge-facts"
 import { readBundledModelKnowledge } from "./model-cards"
 import { createNativeCatalogKnowledgeStore } from "./knowledge-store"
@@ -37,9 +38,10 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     const [providerResponse, modelResponse] = await Promise.all([options.context.provider.list(), options.context.model.list()])
     const providers = providerResponse.data
     const models = modelResponse.data
-    const [publishedModels, priceRegistry] = await Promise.all([
+    const [publishedModels, priceRegistry, sharedCatalog] = await Promise.all([
       options.readPublishedModels?.(models, providers) ?? new Map(),
       options.readPriceRegistry?.(),
+      options.readSharedCatalog?.(),
     ])
     const publicModels = models.filter((model) => {
       const published = publishedModels.get(`${model.providerID}/${model.id}`)
@@ -108,16 +110,18 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       const metadataPrice = published?.inputPricePerMillion !== undefined && published.outputPricePerMillion !== undefined
         ? { inputPerMillion: published.inputPricePerMillion, outputPerMillion: published.outputPricePerMillion, source: published.source }
         : undefined
-      const researchedPrice = knowledgeStore.readPrice(modelRef)
+      const researchedPrice = options.readSharedCatalog ? undefined : knowledgeStore.readPrice(modelRef)
       const publishedPrice = researchedPrice ?? metadataPrice
       const price = researchedPrice ? { source: "provider" as const, verified: true }
         : metadataPrice ? { source: "models.dev" as const, verified: true } : resolveNativePriceSource(model, options)
       const fact = oauth ? nativeModelFacts({ ...model, cost: [] }, "unknown", false, liveRecord?.contextLength)
         : nativeModelFacts(model, price.source, price.verified, liveRecord?.contextLength, publishedPrice)
-      const referencePrice = registryPrice(priceRegistry, model, state?.provider)
+      const sharedFacts = sharedSnapshotFacts(sharedCatalog, model, state?.provider)
+      const referencePrice = options.readSharedCatalog ? sharedFacts?.referencePrice : registryPrice(priceRegistry, model, state?.provider)
       const policy = await options.modelPolicyHealth?.get(modelRef)
       if (policy) unavailableModels[`${model.providerID}/${model.id}`] = { reason: policy.reason, until: policy.unavailableUntil }
-      const enriched = { ...fact, ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}) }
+      const enriched = { ...fact, ...(published ? { published } : {}), ...(referencePrice ? { referencePrice } : {}),
+        ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
       facts.push(policy ? { ...enriched, available: false } : enriched)
       const key = `${model.providerID}/${model.id}`
       transportModelIDs[key] = model.modelID
@@ -136,6 +140,8 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       unregisteredLiveModels,
       unavailableProviders,
       unavailableModels,
+      ...(sharedCatalog ? { sharedCatalog: { revision: sharedCatalog.manifest.sha256, source: sharedCatalog.source,
+        asOf: sharedCatalog.manifest.asOf, checkedAt: sharedCatalog.checkedAt, stale: sharedCatalog.stale } } : {}),
       ...(maintenance ? { maintenance: { queued: maintenance.filter((item) => item.status === "queued").length, paused: maintenance.filter((item) => item.status === "paused").length, running: maintenance.filter((item) => item.status === "running").length, completed: maintenance.filter((item) => item.status === "completed").length, failed: maintenance.filter((item) => item.status === "failed").length, pauseReasons: [...new Set(maintenance.filter((item) => item.status === "paused").map((item) => item.reason ?? "unknown"))] } } : {}),
     }
     return snapshot
@@ -200,6 +206,13 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
   } satisfies NativePool
   const knowledge: NativeKnowledge = {
     get(model) {
+      const key = `${model.providerID}/${model.id}`
+      const current = snapshotValue.models.find((item) => item.providerID === model.providerID && item.id === model.id)
+      if (options.readSharedCatalog) {
+        // The shipped bootstrap only trusts an explicit exact canonical model
+        // or the provider-qualified transport; never a bare shared nickname.
+        return current ? readBundledModelKnowledge(model, { canonical: current.canonical ?? `${model.providerID}/${snapshotValue.transportModelIDs[key]}` }) ?? { model, known: false } : { model, known: false }
+      }
       let local = options.readKnowledge?.(model)
       try {
         local ??= knowledgeStore.read(model)
@@ -207,8 +220,6 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         options.onError?.(`native catalog knowledge read failed for ${model.providerID}/${model.id}`, error)
       }
       if (local && hasUsableModelKnowledge(local)) return local
-      const key = `${model.providerID}/${model.id}`
-      const current = snapshotValue.models.find((item) => item.providerID === model.providerID && item.id === model.id)
       return readBundledModelKnowledge(model, { canonical: current?.canonical, transportID: snapshotValue.transportModelIDs[key] })
         ?? (local ? hasVerifiedKnowledgeSource(local) ? local : { ...local, known: false } : { model, known: false })
     },

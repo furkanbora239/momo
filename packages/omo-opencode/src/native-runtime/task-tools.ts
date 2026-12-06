@@ -3,24 +3,18 @@ import { taskInput, consultInput } from "./tool-operation-inputs"
 import { describeNativeTool } from "./tool-operation-help"
 import { readNativeToolCapabilities } from "./tool-capabilities"
 import { taskToolView } from "./task-tool-brief"
-import { createCatalogMaintenanceRunner } from "./catalog-maintenance-runner"
-import { createNativeCatalogResearchContext } from "./catalog-research-context"
 import { NativeJevAdmissionError } from "@oh-my-opencode/decision-core"
 import { nativeJevApiKey } from "./jev-credentials"
-import { createCatalogJobRouting } from "./catalog-job-routing"
 import { createNativeModelAdmission } from "./model-admission"
 import { z } from "zod"
-import { createNativeResearchMaintenance } from "../native-catalog/research-maintenance"
 import { createNativeModelPolicyHealth } from "../native-catalog/model-policy-health"
 import { createNativeModelPolicyObserver } from "./model-policy-observer"
 import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createNativeTaskEngine } from "../native-task"
 import type { NativeTaskEngine, NativeTaskRole } from "../native-task"
-import { createNativeCatalogAdapter, createNativeCatalogKnowledgeStore, createNativeResearchDiscovery, isAutomaticResearchExecutor, hasUsableModelKnowledge, createNativePublishedModelReader, registerNativeCatalogKnowledgeTool } from "../native-catalog"
-import { createNativePriceRegistryReader } from "../native-catalog/price-registry-reader"
-import { presentReferencePrice } from "../native-catalog/price-presentation"
-import { createNativeRouter, createJsonlNativeRouterStore } from "../native-routing"
+import { createNativeCatalogAdapter, readNativeSharedCatalog } from "../native-catalog"
+import { createNativeRouter, createJsonlNativeRouterStore, createNativeJevBackend } from "../native-routing"
 import { createFileNativeTaskRepository } from "../native-task"
 import { createNativeSessionRuntime } from "./session-runtime"
 import { mapV2TaskEvent } from "../native-task"
@@ -64,64 +58,22 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   const routerStore = createJsonlNativeRouterStore(`${dataRoot}/routing-ledger.jsonl`, {
     legacyPaths: [join(homeRoot(), ".omo/decision-ledger.jsonl")],
   })
-  const knowledgeStore = createNativeCatalogKnowledgeStore(`${homeRoot()}/.omo/native/catalog-knowledge.json`)
   const advisorPool = getAdvisorPoolConfig(ctx.location.directory)
   const modelPolicyHealth = createNativeModelPolicyHealth(`${dataRoot}/model-policy-health.json`)
-  const autoResearch = appConfig.catalog?.auto_research !== false
-  const binding = appConfig.catalog?.research_executor
-  async function researchExecutor() {
-    if (maintenanceRunner.stopping()) return undefined
-    if (binding) return { providerID: binding.providerID, id: binding.modelID }
-    if (!autoResearch) return undefined
-    const models = await catalog.catalog.listAvailable()
-    for (const model of [...models].sort((a, b) => `${a.providerID}/${a.id}`.localeCompare(`${b.providerID}/${b.id}`))) {
-      if (isAutomaticResearchExecutor(model) && await catalog.pool.isAllowed(model)) return { providerID: model.providerID, id: model.id }
-    }
-    return undefined
-  }
-  const maintenance = createNativeResearchMaintenance(`${dataRoot}/catalog-maintenance.json`, {
-    executor: binding ? { providerID: binding.providerID, id: binding.modelID } : undefined,
-    getExecutor: binding ? undefined : researchExecutor,
-    isTargetEligible: async (model) => (await catalog.catalog.listAvailable()).some(item => item.available && item.providerID === model.providerID && item.id === model.id) && await catalog.pool.isAllowed(model),
-    isEligible: async (model) => (await catalog.catalog.listAvailable()).some((item) => item.available && item.toolCall !== false && item.providerID === model.providerID && item.id === model.id && (binding !== undefined || autoResearch && isAutomaticResearchExecutor(item))) && await catalog.pool.isAllowed(model),
-    isBusy: async () => {
-      if (maintenanceRunner.stopping()) return true
-      const tasks = await repository.list()
-      if (tasks.some((task) => !task.maintenance && ["awaiting_selection", "running", "queued", "waiting_children", "waiting_question"].includes(task.state))) return true
-      return researchContext.isBusy()
-    },
-    resume: async (taskID, context) => { if (engine) await engine.resume(taskID, context.rootSessionID) },
-    inspect: async (taskID) => (await repository.get(taskID))?.state,
-    hasKnowledge: async (model) => hasUsableModelKnowledge(await catalog.knowledge.get(model)),
-    create: async ({ model, context, executor, taskID }) => {
-      if (!engine) throw new Error("Native task engine is not ready for maintenance")
-      const snapshot = catalog.snapshot(), key = `${model.providerID}/${model.id}`
-      const facts = snapshot.models.find(item => item.providerID === model.providerID && item.id === model.id)
-      const identity = { transportModelID: snapshot.transportModelIDs[key], canonical: facts?.canonical, name: facts?.displayName, family: facts?.family, description: facts?.published?.description, referencePrice: presentReferencePrice(facts?.referencePrice) }
-      return engine.createResearch({ taskID, executor, callerSessionID: context.rootSessionID, sourceDecisionID: context.decisionId, prompt: `Research the exact model ${model.providerID}/${model.id} from official model cards and documentation. Save a concise summary, strengths and limitations with source URLs using momo_catalog_enrich. Cover coding, research, planning, analysis, writing and image understanding only when documented. Distinguish model capabilities from this endpoint's prices or availability; never infer a free price from another provider. Do not save the public reference as an endpoint price. Leave unsupported claims unknown. Current model identity facts: ${JSON.stringify(identity)}.`, scope: `Origin decision ${context.decisionId}. Exact model ${model.providerID}/${model.id}. Headless maintenance: do not request caller choices or questions.`, })
-    },
-  })
-  const priceRegistry = createNativePriceRegistryReader({
-    directory: join(homeRoot(), ".omo/native/price-registry-v1"),
-    network: appConfig.catalog?.enabled !== false,
-  })
+  const home = homeRoot()
   const catalog = createNativeCatalogAdapter({
     context: ctx,
     modelPolicyHealth,
-    readMaintenance: () => maintenance.list(),
-    homeDirectory: homeRoot(),
+    homeDirectory: home,
+    readSharedCatalog: () => readNativeSharedCatalog(home, appConfig.catalog?.enabled !== false),
     advisorModels: advisorPool.read(),
     routerStore,
-    knowledgeStore,
-    readPriceRegistry: priceRegistry.read,
-    readPublishedModels: createNativePublishedModelReader({ cachePath: join(homeRoot(), ".omo/native/published-models.json") }),
-    researchModel: (model, research) => maintenance.enqueue(model, research),
     onError: (message, error) => console.warn(message, error),
   })
   await catalog.refresh()
   const admission = createNativeModelAdmission({
     context: ctx,
-    homeDirectory: homeRoot(),
+    homeDirectory: home,
     catalog,
     managerProviderID: managerConfig.jev.provider_id,
     managerPublicModelID: managerConfig.jev.authentication === "none" ? managerConfig.jev.model : undefined,
@@ -135,20 +87,20 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
       catalog.setAdvisorModels(models)
     },
   })
-  const jobRouting = createCatalogJobRouting({ directory: ctx.location.directory, catalog, routerStore, managerConfig,
-    classes: appConfig.catalog?.job_classes, waitForKnowledge: autoResearch, revision: admission.revision,
-    beforeRoutingRequest: admission.beforeRoutingRequest, beforeClassificationRequest: admission.beforeClassificationRequest,
+  const jev = createNativeJevBackend({
+    session: "momo-native-routing",
+    baseUrl: managerConfig.jev.base_url,
+    model: managerConfig.jev.model,
+    maxAttempts: managerConfig.jev.max_attempts,
+    beforeRequest: admission.beforeRoutingRequest,
     async getApiKey() {
       await admission.assertManagerProvider()
       try { return await nativeJevApiKey(ctx, managerConfig.jev) }
       catch (error) { throw new NativeJevAdmissionError(error instanceof Error ? error.message : String(error)) }
     },
-    onError: error => console.warn("momo catalog classification failed", error),
   })
   const router = createNativeRouter({
-    authorizeCatalogResearch: async input => autoResearch && !maintenanceRunner.stopping() && input.sourceDecisionID === `catalog-discovery:${input.rootSessionID}` && await researchContext.owns(input.rootSessionID),
-    jev: jobRouting.jev,
-    accountant: jobRouting.accountant,
+    jev,
     ...catalog,
     store: routerStore,
     config: {
@@ -162,22 +114,6 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
   })
   const config = loadNativeRuntimeConfig(ctx.location.directory).background_task
   const client = await discoverNativeV2Client()
-  const researchContext = createNativeCatalogResearchContext({ directory: ctx.location.directory, identity: `${dataRoot}/catalog-discovery`, sessions: client.session })
-  let discoveryStatus: Awaited<ReturnType<ReturnType<typeof createNativeResearchDiscovery>["discover"]>> | undefined
-  const discovery = createNativeResearchDiscovery({
-    listModels: () => catalog.catalog.listAvailable(),
-    isAllowed: model => catalog.pool.isAllowed(model),
-    knowledge: model => catalog.knowledge.get(model),
-    enqueue: async (model, context) => { if (!maintenanceRunner.stopping()) await maintenance.enqueue(model, context) },
-    context: async () => {
-      const executor = await researchExecutor()
-      return executor && !maintenanceRunner.stopping() ? researchContext.context() : undefined
-    },
-  })
-  const maintenanceRunner = createCatalogMaintenanceRunner({
-    discover: async () => { if (autoResearch) discoveryStatus = await discovery.discover() },
-    pump: () => maintenance.pump(),
-  })
   let engine: NativeTaskEngine | undefined
   const sessionRuntime = createNativeSessionRuntime({
     client,
@@ -204,12 +140,8 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     router,
     runtime: sessionRuntime,
     onExecutionFailure: createNativeModelPolicyObserver(sessionRuntime, modelPolicyHealth),
-    canRunMaintenance: async (task) => {
-      if (maintenanceRunner.stopping() || await researchContext.isBusy()) return false
-      if (!autoResearch && task.sourceDecisionID?.startsWith("catalog-discovery:")) return false
-      if (binding) return (await client.session.active())[task.rootSessionID] === undefined
-      return autoResearch && (await catalog.catalog.listAvailable()).some(model => isAutomaticResearchExecutor(model) && model.providerID === task.model?.providerID && model.id === task.model.id)
-    },
+    // Do not restart legacy catalog research jobs from durable task state.
+    canRunMaintenance: async () => false,
     defaultConcurrency: config?.defaultConcurrency ?? 5,
     providerConcurrency: config?.providerConcurrency,
     modelConcurrency: config?.modelConcurrency,
@@ -318,10 +250,9 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     exportDecisions: async () => ({ lines: [...await router.exportLedger()] }),
     catalogSnapshot: async () => {
       const snapshot = await catalog.refresh()
-      return { snapshot: jsonSafe({ ...snapshot, discovery: discoveryStatus, classifier: jobRouting.classifier.status() }), providerIDs: await catalog.listProviderIDs() }
+      return { snapshot: jsonSafe(snapshot), providerIDs: await catalog.listProviderIDs() }
     },
   })
-  const disposeKnowledgeTool = await registerNativeCatalogKnowledgeTool(ctx, knowledgeStore, (agentID) => agentID === "momo-catalog-researcher" && activeOwnedIDs.has(agentID))
   let disposed = false
   const iterator = ctx.event.subscribe()[Symbol.asyncIterator]()
   let eventQueue = Promise.resolve()
@@ -335,34 +266,23 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
         const wasHandled = isFormEvent ? await sessionRuntime.onFormEvent(event) : false
         if (wasHandled) return
         const mapped = mapV2TaskEvent(event)
-        if (mapped) {
-          await nativeEngine.onEvent(mapped)
-          if (["execution.succeeded", "execution.failed", "execution.interrupted"].includes(mapped.type)) await maintenance.pump()
-        }
+        if (mapped) await nativeEngine.onEvent(mapped)
       }).catch((error: unknown) => console.warn("momo native event handling failed", error))
     }
   })()
   await nativeEngine.reconcile()
-  await router.recoverResearch()
-  void maintenanceRunner.run().catch(error => console.warn("momo catalog discovery failed", error))
-  jobRouting.classifier.start()
   const watchdog = setInterval(() => {
-    void priceRegistry.refresh()
-      void Promise.all([nativeEngine.checkWatchdogs(), nativeEngine.retryDeliveries(), maintenanceRunner.run()]).catch((error: unknown) => console.warn("momo native task recovery failed", error))
+    void Promise.all([nativeEngine.checkWatchdogs(), nativeEngine.retryDeliveries()]).catch((error: unknown) => console.warn("momo native task recovery failed", error))
   }, 30_000)
   return {
     engine: nativeEngine,
     dispose: async () => {
       disposed = true
       clearInterval(watchdog)
-      await priceRegistry.dispose()
-      await maintenanceRunner.stop()
-      await jobRouting.classifier.stop()
       await iterator.return?.()
       await eventLoop
       await toolRegistration.dispose()
       await rpcRegistration.dispose()
-      await disposeKnowledgeTool()
       unregisterCatalog()
       unregisterAdvisorPool()
     },
