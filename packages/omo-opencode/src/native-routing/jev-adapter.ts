@@ -1,29 +1,12 @@
 import { nativeJevBillingBinding } from "./jev-billing-binding"
 import { usageFromAttempts } from "./jev-http-usage"
 import { NativeJevUsageError, jevUsage } from "./jev-usage"
-import { NativeJevAdmissionError, createJevClient, type JevCallResult, type JevClient, type JevClientDeps, type PostJson } from "@oh-my-opencode/decision-core"
-import { candidateCriteria, JEV_CHOICE_LIMIT, stagedNativeAnswer } from "./jev-staged-selection"
+import { NativeJevAdmissionError, createJevClient, type JevClient, type JevClientDeps, type PostJson } from "@oh-my-opencode/decision-core"
+import { candidateCriteria, JEV_CHOICE_LIMIT, modelAdequacyQuestions, nativeTaskBrief, stagedNativeAnswer, validatedJevChoice, validatedModelAdequacy } from "./jev-staged-selection"
 import { NativeTopologyFailure } from "./topology-failure"
 import type { NativeJev, NativeJevAnswer, NativeJevHttpAttempt, NativeJevRequest, NativeJevCallAudit } from "./types"
 
 const candidateKey = (role: string, providerID: string, id: string): string => `${role}|${providerID}/${id}`
-
-
-function decodeChoice(raw: JevCallResult["answers"][string] | undefined): {
-  choice: string
-  confidence: number
-  probabilities: Record<string, number>
-} {
-  if (!raw || raw.type !== "choice") return { choice: "", confidence: 0, probabilities: {} }
-  return { choice: raw.choice, confidence: raw.confidence, probabilities: raw.probabilities }
-}
-
-function decodeCandidate(choice: string, request: NativeJevRequest): NativeJevAnswer {
-  const candidate = request.candidates.find((item) => candidateKey(item.role, item.model.providerID, item.model.id) === choice)
-  return candidate
-    ? { role: candidate.role, model: candidate.model, confidence: 0, probabilities: {} }
-    : { role: "", model: { providerID: "", id: "" }, confidence: 0, probabilities: {} }
-}
 
 function questionsFor(request: NativeJevRequest) {
   return {
@@ -35,7 +18,7 @@ function questionsFor(request: NativeJevRequest) {
   }
 }
 
-async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
+async function rankNativeCandidate(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
   if (request.candidates.length > JEV_CHOICE_LIMIT) return stagedNativeAnswer(client, request)
   const rootTask = request.input.kind === "task" && request.input.parentRole === "orchestrator" && request.input.requiredRole === undefined
   let lane: "direct" | "department" = request.input.topology ?? "direct"
@@ -43,29 +26,24 @@ async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promi
   let topologyUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
   if (rootTask && request.input.topology === undefined && request.candidates.some(candidate => ["planner", "executor", "reviewer"].includes(candidate.role)) && request.candidates.some(candidate => !["planner", "executor", "reviewer"].includes(candidate.role))) {
     const criteria = { direct: "A bounded task one worker can complete and check.", department: "A lead owns the full objective across related phases, independent validation or iterative improvement." }
-    const topologyResult = await client.ask(JSON.stringify({ brief: { prompt: request.input.prompt, scope: request.input.scope, acceptance: request.input.acceptance }, roles: request.allowedRoles }), { topology: {
+    const topologyResult = await client.ask(JSON.stringify({ brief: nativeTaskBrief(request.input), roles: request.allowedRoles }), { topology: {
       type: "choice", instructions: "Decide ownership for the intact objective before role and model selection. Assess scope and acceptance, rather than matching isolated words.", criteria,
     } })
-    const selected = decodeChoice(topologyResult.answers.topology)
-    if ((selected.choice !== "direct" && selected.choice !== "department") || !Number.isFinite(selected.confidence) || selected.confidence < 0 || selected.confidence > 1) throw new Error("malformed Jev topology response")
-    lane = selected.choice
+    const selected = validatedJevChoice(topologyResult, "topology", criteria)
+    lane = selected.choice as keyof typeof criteria
     laneConfidence = selected.confidence
     topologyUsage = { inputTokens: topologyResult.usage.inputTokens, outputTokens: topologyResult.usage.outputTokens, costUsd: topologyResult.costUsd }
   }
   const candidates = rootTask ? request.candidates.filter(candidate => lane === "department" ? ["planner", "executor", "reviewer"].includes(candidate.role) : !["planner", "executor", "reviewer"].includes(candidate.role)) : request.candidates
   if (!candidates.length) throw new Error(`no eligible ${lane} candidates`)
   const narrowed = { ...request, candidates }
-  let result: JevCallResult
-  try { result = await client.ask(JSON.stringify(narrowed), questionsFor(narrowed)) }
-  catch (error) {
-    if (!rootTask) throw error
-    throw new NativeTopologyFailure(error, { lane, confidence: laneConfidence, rationale: `Jev assigned ${lane} ownership before role and model selection.` })
-  }
-  {
-    const candidateChoice = decodeChoice(result.answers.candidate)
-    const decoded = decodeCandidate(candidateChoice.choice, narrowed)
+  const questions = questionsFor(narrowed)
+  try {
+    const result = await client.ask(JSON.stringify(narrowed), questions)
+    const candidateChoice = validatedJevChoice(result, "candidate", questions.candidate.criteria)
+    const candidate = candidates.find((item) => candidateKey(item.role, item.model.providerID, item.model.id) === candidateChoice.choice)!
     return {
-      ...decoded,
+      role: candidate.role, model: candidate.model,
       confidence: Math.min(candidateChoice.confidence, laneConfidence),
       probabilities: candidateChoice.probabilities,
       lane,
@@ -74,6 +52,30 @@ async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promi
       source: { answers: result.answers, model: result.model, latencyMs: result.latencyMs },
       usage: { inputTokens: topologyUsage.inputTokens + result.usage.inputTokens, outputTokens: topologyUsage.outputTokens + result.usage.outputTokens, costUsd: topologyUsage.costUsd + result.costUsd },
     }
+  } catch (error) {
+    if (!rootTask) throw error
+    throw new NativeTopologyFailure(error, { lane, confidence: laneConfidence, rationale: `Jev assigned ${lane} ownership before role and model selection.` })
+  }
+}
+
+async function nativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
+  const answer = await rankNativeCandidate(client, request)
+  const candidate = request.candidates.find(item => item.role === answer.role && item.model.providerID === answer.model.providerID && item.model.id === answer.model.id)
+  if (!candidate) throw new Error("missing Jev finalist")
+  const row = candidateCriteria([candidate])[candidateKey(candidate.role, candidate.model.providerID, candidate.model.id)]!
+  try {
+    const result = await client.ask(JSON.stringify({
+      brief: nativeTaskBrief(request.input), selectedCandidate: JSON.parse(row),
+    }), modelAdequacyQuestions)
+    const adequacy = validatedModelAdequacy(result)
+    return {
+      ...answer, modelAdequacy: adequacy.choice, confidence: Math.min(answer.confidence, adequacy.confidence),
+      source: { preference: answer.source, adequacy: result },
+      usage: { inputTokens: (answer.usage?.inputTokens ?? 0) + result.usage.inputTokens, outputTokens: (answer.usage?.outputTokens ?? 0) + result.usage.outputTokens, costUsd: (answer.usage?.costUsd ?? 0) + result.costUsd },
+    }
+  } catch (error) {
+    if (request.input.kind !== "task" || request.input.parentRole !== "orchestrator" || !answer.lane) throw error
+    throw new NativeTopologyFailure(error, { lane: answer.lane, confidence: answer.laneConfidence ?? 1, rationale: answer.topologyRationale ?? "" })
   }
 }
 

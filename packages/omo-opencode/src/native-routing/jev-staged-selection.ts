@@ -47,6 +47,34 @@ export function validatedJevChoice(result: JevCallResult, name: string, criteria
   return answer
 }
 
+export function nativeTaskBrief(input: NativeJevRequest["input"]) {
+  const { prompt, scope, acceptance, requiredContextLength, requiredCapabilities } = input
+  return { prompt, scope, acceptance, requiredContextLength, requiredCapabilities }
+}
+
+const adequacyCriteria = {
+  adequate: "The supplied evidence supports this model completing this specific task.",
+  inadequate: "The supplied evidence shows this model cannot complete this task.",
+  unknown: "Task-relevant evidence is insufficient.",
+}
+
+export const modelAdequacyQuestions = {
+  modelAdequacy: { type: "choice", criteria: adequacyCriteria,
+    instructions: "Assess only the selected model against this task and its role. Distinguish adequacy from preference. Pricing, similar names, and class recommendations do not establish ability. Benchmark observations are not verified runtime results; consider their task, harness and configuration applicability. If the supplied evidence does not support this specific task, choose unknown." },
+} satisfies JevQuestionSet
+
+export function validatedModelAdequacy(result: JevCallResult) {
+  const answer = validatedJevChoice(result, "modelAdequacy", adequacyCriteria)
+  // The wire client normalizes omitted confidence to zero. An affirmative
+  // verdict without confidence cannot authorize dispatch, even at a zero threshold.
+  if (answer.choice === "adequate" && answer.confidence === 0) throw new Error("Jev task adequacy has no affirmative confidence")
+  const probability = answer.probabilities[answer.choice]!
+  if (probability <= 0 || Object.values(answer.probabilities).some(value => value > probability)) {
+    throw new Error("Contradictory Jev task adequacy probabilities")
+  }
+  return { ...answer, choice: answer.choice as keyof typeof adequacyCriteria }
+}
+
 /** Hierarchical conditional selection keeps every eligible model represented at each split. */
 export async function stagedNativeAnswer(client: JevClient, request: NativeJevRequest): Promise<NativeJevAnswer> {
   const stages: { questionNames: string[]; result: JevCallResult }[] = []

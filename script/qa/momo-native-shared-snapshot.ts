@@ -56,6 +56,17 @@ const receipt: Record<string, unknown> = { status: "failed", mode, noInference: 
 const urlLog: { stage: Mode; path: string; etag: string | null }[] = []
 const errors: string[] = []
 const toolNames: (string | undefined)[][] = []
+const routes: { menu: string; scenario: string; stages: string[]; error: string }[] = []
+const schemaPayloads: unknown[] = []
+const schemaProbe = `
+const get = async (tool, operation) => JSON.parse(await tool({action:'help',operation}));
+const schemas = await Promise.all([get(tools.momo_task,'select'), get(tools.momo_task,'candidates'), get(tools.momo_consult,'candidates')]);
+if (schemas.some(entry => !entry.inputSchema.properties.role.enum.includes('worker') || entry.inputSchema.properties.role.enum.includes('catalog-researcher')))
+  throw new Error('Unexpected public role enum');
+return {proof:'PUBLIC_ROLE_SCHEMAS_VERIFIED',schemas};`
+const filler = Array.from({ length: 64 }, (_, i) => `route-fixture-${i}`)
+let expanded = false
+let probe: "exact" | "alias" | "error" | "schema" = "exact"
 let usedTool = false
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
   const target = new URL(request.url).pathname
@@ -76,24 +87,57 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
     if (target.endsWith("/systemone")) {
       const body = await request.json() as JevRequest
       requests.push(body)
-      assert.deepEqual(Object.keys(body.questions), ["candidate"], "No catalog teacher or job-class grading calls")
-      const choice = `worker|${fromProvider}/${fromRelease}`
-      assert(Object.hasOwn(body.questions.candidate!.criteria, choice))
-      return Response.json({ answers: { candidate: { type: "choice", choice, confidence: 0.1, probabilities: { [choice]: 1 } } }, usage: { input_tokens: 12, output_tokens: 6 } })
+      const [question] = Object.keys(body.questions)
+      assert(question && Object.keys(body.questions).length === 1)
+      const finalist = probe === "alias" ? fromRelease.toUpperCase() : fromRelease
+      let choice: string, confidence = 0.99
+      if (question === "role") {
+        assert(expanded)
+        choice = "worker"
+      } else if (question === "candidate") {
+        choice = `worker|${fromProvider}/${finalist}`
+        // Do not dispatch the exact fixture through a non-loopback transport.
+        if (probe === "exact") confidence = 0.1
+      } else {
+        assert.equal(question, "modelAdequacy", "Unexpected routing or catalog maintenance call")
+        const preference = requests.at(-2)!
+        const { prompt, scope, acceptance } = JSON.parse(preference.state).input
+        assert(prompt.includes("Choose an eligible worker from native evidence"))
+        assert.equal(scope, "fixture scope")
+        assert.equal(acceptance, "fixture acceptance")
+        const state = JSON.parse(body.state)
+        assert.deepEqual(state, {
+          brief: { prompt, scope, acceptance },
+          selectedCandidate: JSON.parse(preference.questions.candidate!.criteria[`worker|${fromProvider}/${finalist}`]!),
+        })
+        if (probe === "error") return Response.json({ error: "mock adequacy script error", usage: { input_tokens: 12, output_tokens: 6 } }, { status: 400 })
+        if (probe === "alias") assert.equal(state.selectedCandidate.sharedCatalog, "unknown")
+        choice = probe === "alias" ? "unknown" : "adequate"
+      }
+      assert(Object.hasOwn(body.questions[question]!.criteria, choice))
+      return Response.json({ answers: { [question]: { type: "choice", choice, confidence, probabilities: { [choice]: 1 } } }, usage: { input_tokens: 12, output_tokens: 6 } })
     }
     assert.equal(target, "/model/v1/chat/completions")
     const body = await request.json() as ContractRequest
     assert.equal(body.model, "root")
     toolNames.push(body.tools?.map(tool => tool.function?.name) ?? [])
     if (!body.tools?.length) return contractResponse("root", { text: "Shared catalog QA" })
+    if (probe === "schema") {
+      const payload = body.messages.find(message => message.role === "tool" && JSON.stringify(message.content).includes("PUBLIC_ROLE_SCHEMAS_VERIFIED"))
+      if (payload) schemaPayloads.push(payload.content)
+      if (usedTool) return contractResponse("root", { text: "Inspect the public schemas receipt." })
+      usedTool = true
+      return contractResponse("root", { code: schemaProbe })
+    }
     if (usedTool) return contractResponse("root", { text: "Inspect the native candidate payload receipt." })
+    const assignment = { action: "create", prompt: "Choose an eligible worker from native evidence", topology: "direct", scope: "fixture scope", acceptance: "fixture acceptance", view: "brief" }
     if (body.tools?.some(tool => tool.function?.name === "momo_task")) {
       usedTool = true
-      return contractResponse("root", { tool: { name: "momo_task", arguments: { action: "create", prompt: "Choose an eligible worker from native evidence", topology: "direct", view: "brief" } } })
+      return contractResponse("root", { tool: { name: "momo_task", arguments: assignment } })
     }
     assert(body.tools?.some(tool => tool.function?.name === "execute"), "Native execute tool not exposed")
     usedTool = true
-    return contractResponse("root", { code: "return JSON.parse(await tools.momo_task({action:'create',prompt:'Choose an eligible worker from native evidence',topology:'direct',view:'brief'}))" })
+    return contractResponse("root", { code: `return JSON.parse(await tools.momo_task(${JSON.stringify(assignment)}))` })
   } catch (error) {
     errors.push(String(error))
     return Response.json({ error: String(error) }, { status: 500 })
@@ -155,7 +199,7 @@ await ctx.provider.transform(editor=>{
 for(const row of editor.list())editor.remove(row.provider.id);
 add(editor,'qa-root','@opencode/ai/providers/openai-compatible',allowed+'/model/v1',[['root',1],['not-on-live-endpoint']]);
 add(editor,'qa-manager','@opencode/ai/providers/openai-compatible',allowed+'/manager/v1',[]);
-const rows=[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],['outside-pool']];
+const rows=[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],['outside-pool'],...${JSON.stringify(expanded ? filler : [])}.map(id=>[id])];
 if(provider==='openai')add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[...rows,[bootstrap]]);
 else{
 add(editor,'anthropic','aisdk:@ai-sdk/anthropic','https://api.anthropic.com/v1',rows);
@@ -169,7 +213,7 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
       jev: { provider_id: "qa-manager", base_url: `${loopback}/manager/v1`, model: "manager", max_attempts: 1 },
     } } }))
     await writeFile(join(qa.env.HOME!, ".omo/model-pool.json"), JSON.stringify({ version: 1, allowed:
-      [...[fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy"].map(modelID => ({ providerID: fromProvider, modelID })),
+      [...[fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy", ...(expanded ? filler : [])].map(modelID => ({ providerID: fromProvider, modelID })),
         { providerID: "openai", modelID: bootstrapModel }], updatedAt: asOf }))
   }
   const cacheFor = (qa: QAHarness) => join(qa.env.HOME!, ".omo/native/shared-catalog-v1.json")
@@ -193,11 +237,17 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
   }
   const initial = await capture()
   assert(initial.sharedCatalog)
-  async function select() {
+  async function drive() {
     const previousRequests = requests.length
     usedTool = false
     const session = await client.session.create({ location: { directory: qa.project }, agent: "momo-orchestrator", model: { providerID: "qa-root", id: "root" } })
     await client.session.prompt({ sessionID: session.id, text: "Choose an eligible worker in the local test fixture." })
+    if (probe === "schema") {
+      await client.session.wait({ sessionID: session.id })
+      assert.equal(requests.length, previousRequests, "Schema discovery must not route")
+      assert(schemaPayloads.length > 0, JSON.stringify(await client.session.context({ sessionID: session.id })))
+      return {}
+    }
     try { await until(async () => requests.length, count => count > previousRequests, "one on-demand native routing request", 15_000) }
     catch (error) {
       receipt.toolContext = await client.session.context({ sessionID: session.id })
@@ -205,12 +255,20 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
       throw error
     }
     await client.session.wait({ sessionID: session.id })
-    assert.equal(requests.length, previousRequests + 1, "Expected one on-demand route, not background requests")
-    const criteria = requests.at(-1)!.questions.candidate!.criteria
+    const trace = requests.slice(previousRequests)
+    const stages = trace.flatMap(row => Object.keys(row.questions))
+    assert.deepEqual(stages, expanded ? ["role", "candidate", "modelAdequacy"] : ["candidate", "modelAdequacy"])
+    const tasks = (await client.rpc.call({ rpcID: "momo.native", method: "tasks", input: { rootSessionID: session.id }, location: { directory: qa.project } }) as { output: { tasks: { state: string; error: string }[] } }).output.tasks
+    assert.equal(tasks.length, 1)
+    assert.equal(tasks[0]!.state, "awaiting_selection")
+    assert.match(tasks[0]!.error, probe === "alias" ? /adequacy is unknown/ : probe === "error" ? /400/ : /confidence/)
+    routes.push({ menu: expanded ? "large" : "small", scenario: probe, stages, error: tasks[0]!.error })
+    const criteria = trace.at(-2)!.questions.candidate!.criteria
     assert(!Object.keys(criteria).some(key => key.includes("outside-pool") || key.includes("qa-root") || key.startsWith("catalog-researcher|")))
     return criteria
   }
-  const criteria = await select()
+  if (mode === "fixture") { probe = "schema"; await drive(); probe = "exact" }
+  const criteria = await drive()
   const exact = JSON.parse(criteria[`worker|${fromProvider}/${fromRelease}`]!)
   assert.equal(exact.pricesPerMillion.input, 0.5)
   assert.equal(exact.referencePrice.kind, "shared-catalog-reference")
@@ -225,6 +283,7 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
   }
   const unknown = JSON.parse(criteria[`worker|${fromProvider}/${fromRelease.toUpperCase()}`]!)
   assert.equal(unknown.sharedCatalog, "unknown")
+  if (mode === "fixture") { probe = "alias"; await drive(); probe = "error"; await drive(); probe = "exact" }
   await qa.stop()
   if (mode === "published") {
     assert.equal(initial.sharedCatalog.revision, receipt.publicSHA256)
@@ -289,12 +348,21 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
     await writeFile(cachePath, "corrupt-on-disk")
     client = await qa.start()
     assert.equal((await capture()).sharedCatalog, undefined, "Cold offline boot must keep local models and drop corrupt enrichment")
-    const offlineCriteria = await select()
+    const offlineCriteria = await drive()
     const offlineKnown = JSON.parse(offlineCriteria[`worker|openai/${bootstrapModel}`]!)
     assert.equal(offlineKnown.knowledge.known, true)
     assert.equal(offlineKnown.referencePrice, undefined)
     assert.equal(JSON.parse(offlineCriteria[`worker|${fromProvider}/${fromRelease.toUpperCase()}`]!).knowledge, "unknown")
     receipt.exactOfflineBootstrap = true
+    await qa.stop()
+    pair = { manifest: JSON.stringify({ schemaVersion: 1, asOf: updated.asOf, sha256: updatedSHA, bytes: Buffer.byteLength(updatedBytes), path }), snapshot: updatedBytes }
+    stage = "cold"; expanded = true
+    await installFixture(qa)
+    client = await qa.start()
+    assert((await capture()).sharedCatalog)
+    await drive()
+    probe = "alias"; await drive()
+    probe = "error"; await drive()
   } else assert.equal(initial.sharedCatalog.revision, receipt.prereleaseSHA256)
   assert.equal(errors.length, 0, "Fixture received unexpected requests")
   receipt.status = "passed"
@@ -305,10 +373,12 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
   receipt.catalogRequests = urlLog
   receipt.loopbackPaths = origins
   receipt.routingCounts = requests.length
+  receipt.routes = routes
   receipt.fixtureErrors = errors
   receipt.toolNames = toolNames
   await writeFile(join(evidence, "receipt.json"), JSON.stringify(receipt, null, 2))
   await writeFile(join(evidence, "synthetic-routing-payloads.json"), JSON.stringify(requests, null, 2))
+  await writeFile(join(evidence, "public-help-schema-messages.json"), JSON.stringify(schemaPayloads, null, 2))
 }
 assert.equal(receipt.status, "passed")
 console.log(`Native shared snapshot QA passed (${mode}): ${evidence}/receipt.json`)

@@ -344,9 +344,10 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && activeRoles(input).includes(candidate.role) &&
       (input.requiredRole !== undefined ? answer.role === input.requiredRole : input.kind !== "consultation" ? answer.role !== "advisor" : answer.role === "advisor") &&
       answer.lane === expectedLane
-    if (!decisionValid || confidence < threshold) {
+    const veto = answer.modelAdequacy !== undefined && answer.modelAdequacy !== "adequate"
+    if (!decisionValid || veto || confidence < threshold) {
       const uncertain = rankUncertainCandidates(topologyCandidates, probabilities)
-      const reason = !decisionValid ? "jev returned an ineligible candidate" : `jev confidence ${confidence.toFixed(3)} is below ${threshold}`
+      const reason = !decisionValid ? "jev returned an ineligible candidate" : veto ? `jev task adequacy is ${answer.modelAdequacy}` : `jev confidence ${confidence.toFixed(3)} is below ${threshold}`
       const choices = uncertain.length ? uncertain : topologyCandidates.slice(0, 3)
       const record = { ...makeRecord(request, "awaiting_selection", reason, answer, probabilities), topologyDecision, candidateSnapshots: [...pending.candidateSnapshots, { capturedAt: new Date(now()).toISOString(), source: "post-jev-revalidation" as const, candidates: topologyCandidates }], choiceCandidates: choices }
       await setRecord(record)

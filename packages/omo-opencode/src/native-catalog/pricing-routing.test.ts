@@ -52,12 +52,14 @@ describe("source-backed pricing to Jev", () => {
       let transmitted: Record<string, string> = {}
       const jev = createNativeJevBackend({
         getApiKey: () => "fixture-key",
+        maxAttempts: 1,
         postJson: async (_url, _headers, body) => {
-          const request = body as { questions: { candidate: { criteria: Record<string, string> } } }
-          transmitted = request.questions.candidate.criteria
+          const request = body as { questions: { candidate?: { criteria: Record<string, string> } } }
+          if (request.questions.candidate) transmitted = request.questions.candidate.criteria
           const freeKey = "worker|fake/free-alias"
           return { status: 200, body: { model: "local-fixture", answers: {
             candidate: { type: "choice", choice: freeKey, confidence: 0.99, probabilities: { [freeKey]: 1 } },
+            modelAdequacy: { type: "choice", choice: "adequate", confidence: 0.99, probabilities: { adequate: 1 } },
             lane: { type: "choice", choice: "direct", confidence: 0.99, probabilities: { direct: 1 } },
           }, usage: { input_tokens: 10, output_tokens: 2 } } }
         },

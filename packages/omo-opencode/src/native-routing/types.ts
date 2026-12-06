@@ -157,6 +157,8 @@ export interface NativeJevAnswer {
   readonly role: NativeRole | string
   readonly model: NativeModelRef
   readonly confidence: number
+  /** On-demand task-specific veto, distinct from the conditional preference. */
+  readonly modelAdequacy?: "adequate" | "inadequate" | "unknown"
   readonly probabilities: Readonly<Record<string, number>>
   readonly rationale?: string
   readonly lane?: "direct" | "department"

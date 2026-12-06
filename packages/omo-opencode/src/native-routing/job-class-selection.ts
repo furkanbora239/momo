@@ -1,7 +1,7 @@
 // MODIFIED: momo job suitability is selected before native execution role and model.
 import type { JevCallResult, JevClient, JevQuestionSet } from "@oh-my-opencode/decision-core"
 import type { JobClassDefinitions, JobClassificationProfile } from "../native-catalog/job-classification-types"
-import { candidateCriteria, JEV_CHOICE_LIMIT, nativeRoleDescriptions, validatedJevChoice } from "./jev-staged-selection"
+import { candidateCriteria, JEV_CHOICE_LIMIT, modelAdequacyQuestions, nativeRoleDescriptions, nativeTaskBrief, validatedJevChoice, validatedModelAdequacy } from "./jev-staged-selection"
 import { allowedRoles } from "./role-policy"
 import type { NativeTopologyDecision } from "./topology-failure"
 import type { NativeCandidate, NativeJevAnswer, NativeJevRequest, NativeModelRef } from "./types"
@@ -66,7 +66,7 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
       ? "No confident suitable cached job memberships; classification pending, no Jev request sent"
       : "No suitable eligible models in the configured job classes; no Jev request sent")
   }
-  const brief = { prompt: request.input.prompt, scope: request.input.scope, acceptance: request.input.acceptance }
+  const brief = nativeTaskBrief(request.input)
   let confidence = 1
   async function ask(state: Record<string, unknown>, questions: JevQuestionSet) {
     const serialized = JSON.stringify(state)
@@ -152,13 +152,8 @@ export async function selectJobClassModel(client: JevClient, request: NativeJevR
       const candidate = selectedCandidates.find((entry) => candidateKey(entry) === selected.choice)!
       let acceptanceConfidence = selected.confidence
       if (preferenceConfidence < threshold) {
-        const adequacyCriteria = { adequate: "Supplied evidence supports this model completing this specific task", inadequate: "Supplied evidence shows this model cannot complete this task", unknown: "Evidence is insufficient to assess this task" }
-        const adequacyResult = await ask({ brief, jobClass, role, selectedCandidate: JSON.parse(criteria[selected.choice]!) }, {
-          modelAdequacy: { type: "choice", instructions: "Assess this selected model's adequacy for the specific task using the supplied evidence. Distinguish adequacy from preference among several adequate models. Published descriptions are evidence, class memberships are recommendations, and missing abilities remain unknown.", criteria: adequacyCriteria },
-        })
-        const adequacy = validatedJevChoice(adequacyResult, "modelAdequacy", adequacyCriteria)
-        const selectedProbability = adequacy.probabilities[adequacy.choice]!
-        if (selectedProbability <= 0 || Object.values(adequacy.probabilities).some(probability => probability > selectedProbability)) fail("selection_failed", "Contradictory Jev task adequacy probabilities")
+        const adequacyResult = await ask({ brief, jobClass, role, selectedCandidate: JSON.parse(criteria[selected.choice]!) }, modelAdequacyQuestions)
+        const adequacy = validatedModelAdequacy(adequacyResult)
         if (adequacy.choice !== "adequate" || adequacy.confidence < threshold) {
           // Exclude only this decision's unconfirmed candidate, never its catalog facts.
           selectedCandidates = selectedCandidates.filter(entry => candidateKey(entry) !== selected.choice)
