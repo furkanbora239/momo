@@ -142,15 +142,18 @@ export function createSharedSnapshotReader<T extends Snapshot>(options: {
     const signal = AbortSignal.timeout(4000)
     const fetcher = options.fetchImpl ?? fetch
     const etag = cache?.etag
-    const response = await fetcher(options.manifestURL, { redirect: "error", signal, headers: etag ? { "If-None-Match": etag } : undefined })
+    const request = { redirect: "error", credentials: "omit", cache: "no-store", signal } as const
+    const response = await fetcher(options.manifestURL, { ...request, headers: etag ? { "If-None-Match": etag } : undefined })
     if (response.status === 304) {
       if (!cache || !etag) throw new Error("Unexpected catalog not-modified response")
+      const validator = response.headers.get("etag")
+      if (validator !== null && validator.replace(/^W\//, "") !== etag.replace(/^W\//, "")) throw new Error("Catalog 304 validator changed")
       cache = { ...cache, checkedAt: now() }
     } else {
       const manifest = schema.parse(json(await download(response, maxManifestBytes)))
       if (cache && Date.parse(manifest.asOf) < Date.parse(cache.manifest.asOf)) throw new Error("Catalog snapshot rolled back")
       const payload = manifest.sha256 === cache?.manifest.sha256 ? cache.payload :
-        await download(await fetcher(sourceURL(manifest), { redirect: "error", signal }), manifest.bytes)
+        await download(await fetcher(sourceURL(manifest), request), manifest.bytes)
       const snapshot = validate(manifest, payload)
       cache = { manifest, payload, snapshot, etag: etagSchema.safeParse(response.headers.get("etag")).data, checkedAt: now() }
     }

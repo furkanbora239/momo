@@ -104,6 +104,7 @@ export async function registerNativeTools(ctx: Plugin.Context, activeOwnedIDs: R
     ...catalog,
     store: routerStore,
     config: {
+      disableCatalogResearch: true,
       getAdvisorModels: () => advisorPool.read(),
       confidenceThreshold: managerConfig.jev.confidence_threshold,
       breakerFailures: managerConfig.jev.circuit_breaker.failures,

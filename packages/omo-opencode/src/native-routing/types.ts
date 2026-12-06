@@ -267,6 +267,7 @@ export interface NativeRouterStore {
 }
 
 export interface NativeRouterConfig {
+  readonly disableCatalogResearch?: boolean
   readonly confidenceThreshold?: number
   readonly breakerFailures?: number
   readonly breakerCooldownMs?: number

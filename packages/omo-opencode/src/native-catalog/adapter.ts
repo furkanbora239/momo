@@ -1,14 +1,14 @@
 import type { ModelInfo, ProviderInfo } from "@opencode/client"
 import { join } from "node:path"
 import { createNativeLedgerOutcomeReader } from "../native-routing/outcome-reader"
-import type { NativeCatalog, NativeKnowledge, NativeModelRef, NativeOutcomeStore, NativePool } from "../native-routing/types"
+import type { NativeCatalog, NativeKnowledge, NativeKnowledgeFact, NativeModelRef, NativeOutcomeStore, NativePool } from "../native-routing/types"
 import { isModelAllowed } from "../shared/model-pool"
 import { isProviderDisabled } from "../shared/provider-toggles"
 import { createProviderHealthStore } from "../shared/provider-health"
 import { createNativeControlStores } from "./native-control-stores"
 import { createNativeLiveModelCache, fetchNativeLiveModels, type NativeLiveModel, type NativeLiveModelsResult } from "./live-models"
 import { nativeModelFacts, resolveNativePriceSource } from "./model-facts"
-import { registryPrice } from "./reference-prices"
+import { matchesReferenceTransport, registryPrice } from "./reference-prices"
 import { sharedSnapshotFacts } from "./shared-snapshot-facts"
 import { hasUsableModelKnowledge, hasVerifiedKnowledgeSource } from "./knowledge-facts"
 import { readBundledModelKnowledge } from "./model-cards"
@@ -29,12 +29,13 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
   let snapshotValue: NativeCatalogSnapshot = {
     fetchedAt: "", connectedProviders: [], models: [], sources: {}, transportModelIDs: {}, unregisteredLiveModels: {}, unavailableProviders: {},
   }
+  let bootstrapValue: ReadonlyMap<string, NativeKnowledgeFact> = new Map()
   let advisorModels = new Set((options.advisorModels ?? []).map((model) => `${model.providerID}/${model.id}`))
-  let refreshPromise: Promise<NativeCatalogSnapshot> | undefined
+  let refreshPromise: ReturnType<typeof refreshSnapshot> | undefined
   let refreshGeneration = 0
   let pendingGeneration = 0
 
-  async function refreshSnapshot(): Promise<NativeCatalogSnapshot> {
+  async function refreshSnapshot() {
     const [providerResponse, modelResponse] = await Promise.all([options.context.provider.list(), options.context.model.list()])
     const providers = providerResponse.data
     const models = modelResponse.data
@@ -89,6 +90,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     const eligibleIDs = new Set(activeProviders.map((provider) => provider.id))
     const activeByID = new Map(connectionStates.map(state => [state.provider.id, state]))
     const facts: NativeCatalogModelFacts[] = []
+    const bootstrap = new Map<string, NativeKnowledgeFact>()
     const unavailableModels: Record<string, { reason: string; until: number }> = {}
     const sources: Record<string, readonly string[]> = {}
     const transportModelIDs: Record<string, string> = {}
@@ -124,6 +126,10 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         ...(sharedFacts ? { sharedCatalog: sharedFacts.sharedCatalog } : {}) }
       facts.push(policy ? { ...enriched, available: false } : enriched)
       const key = `${model.providerID}/${model.id}`
+      if (options.readSharedCatalog && matchesReferenceTransport(model, state?.provider, true)) {
+        const card = readBundledModelKnowledge(modelRef, { canonical: `${model.providerID}/${model.modelID}` })
+        if (card) bootstrap.set(key, card)
+      }
       transportModelIDs[key] = model.modelID
       sources[key] = liveRecord === undefined
         ? ["opencode.provider.list", "opencode.model.list"]
@@ -144,7 +150,7 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
         asOf: sharedCatalog.manifest.asOf, checkedAt: sharedCatalog.checkedAt, stale: sharedCatalog.stale } } : {}),
       ...(maintenance ? { maintenance: { queued: maintenance.filter((item) => item.status === "queued").length, paused: maintenance.filter((item) => item.status === "paused").length, running: maintenance.filter((item) => item.status === "running").length, completed: maintenance.filter((item) => item.status === "completed").length, failed: maintenance.filter((item) => item.status === "failed").length, pauseReasons: [...new Set(maintenance.filter((item) => item.status === "paused").map((item) => item.reason ?? "unknown"))] } } : {}),
     }
-    return snapshot
+    return { snapshot, bootstrap }
   }
 
   function collectUnregisteredLiveModels(
@@ -169,12 +175,13 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
     }
     const generation = pendingGeneration
     const pending = refreshPromise
-    let snapshot: NativeCatalogSnapshot
+    let result: Awaited<typeof pending>
     try {
-      snapshot = await pending
+      result = await pending
     } finally {
       if (refreshPromise === pending) refreshPromise = undefined
     }
+    const { snapshot, bootstrap } = result
     const current = await connectedNativeProviders({
       context: options.context,
       toggles: () => options.readToggles?.() ?? controlStores.readProviderToggles(),
@@ -193,7 +200,14 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
       unregisteredLiveModels: filterKeys(snapshot.unregisteredLiveModels),
       unavailableProviders: { ...snapshot.unavailableProviders, ...current.unavailable },
     }
-    if (generation === refreshGeneration) snapshotValue = visible
+    if (generation === refreshGeneration) {
+      snapshotValue = visible
+      bootstrapValue = new Map(visible.models.flatMap(model => {
+        const key = `${model.providerID}/${model.id}`
+        const card = bootstrap.get(key)
+        return card ? [[key, card] as const] : []
+      }))
+    }
     return visible
   }
 
@@ -207,12 +221,8 @@ export function createNativeCatalogAdapter(options: NativeCatalogAdapterOptions)
   const knowledge: NativeKnowledge = {
     get(model) {
       const key = `${model.providerID}/${model.id}`
+      if (options.readSharedCatalog) return bootstrapValue.get(key) ?? { model, known: false }
       const current = snapshotValue.models.find((item) => item.providerID === model.providerID && item.id === model.id)
-      if (options.readSharedCatalog) {
-        // The shipped bootstrap only trusts an explicit exact canonical model
-        // or the provider-qualified transport; never a bare shared nickname.
-        return current ? readBundledModelKnowledge(model, { canonical: current.canonical ?? `${model.providerID}/${snapshotValue.transportModelIDs[key]}` }) ?? { model, known: false } : { model, known: false }
-      }
       let local = options.readKnowledge?.(model)
       try {
         local ??= knowledgeStore.read(model)

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
-import { isAbsolute, join } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import { createSharedSnapshotReader } from "../../packages/omo-opencode/src/native-catalog/shared-snapshot-reader"
 import { parseSharedCatalogSnapshot } from "../../packages/omo-opencode/src/native-catalog/shared-snapshot"
 import { harness, until } from "./momo-native-job-classification-harness"
@@ -21,6 +21,7 @@ const mode = process.argv.includes("--public") ? "published" : "fixture"
 const asOf = new Date().toISOString()
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex")
 const fromRelease = process.env.MOMO_QA_SHARED_MODEL ?? "qa-exact-v1"
+const bootstrapModel = fromRelease === "gpt-6-luna" ? "gpt-6.2-sol" : "gpt-6-luna"
 const makeFixture = () => {
   const sourceIDs = ["models.dev", "livebench", "arena"]
   const releaseID = `openai/${fromRelease}`
@@ -35,7 +36,7 @@ const makeFixture = () => {
   const hash = sha256(snapshot)
   return { manifest: JSON.stringify({ schemaVersion: 1, asOf, sha256: hash, bytes: Buffer.byteLength(snapshot), path: `snapshots/${hash}.json` }), snapshot }
 }
-type Mode = "cold" | "same" | "corrupt" | "offline"
+type Mode = "cold" | "same" | "corrupt" | "offline" | "changed"
 let stage: Mode = "cold", pair = makeFixture(), path = "", requests: JevRequest[] = [], origins: string[] = []
 const receipt: Record<string, unknown> = { status: "failed", mode, noInference: true }
 const urlLog: { stage: Mode; path: string; etag: string | null }[] = []
@@ -51,7 +52,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
       if (stage === "offline") return new Response(null, { status: 503 })
       if (target === "/catalog/manifest.json") {
         if (stage === "same" && match === '"fixture"') return new Response(null, { status: 304 })
-        return new Response(pair.manifest, { headers: { etag: '"fixture"' } })
+        return new Response(pair.manifest, { headers: { etag: stage === "changed" ? '"new-fixture"' : '"fixture"' } })
       }
       assert.equal(target, `/catalog/${path}`)
       return new Response(stage === "corrupt" ? "corrupt-download" : pair.snapshot)
@@ -108,14 +109,16 @@ try {
   }
   path = JSON.parse(pair.manifest).path
   const loopback = `http://127.0.0.1:${server.port}`
-  const source = join(process.cwd(), "dist/index.js")
-  await writeFile(join(qa.plugin, "package.json"), JSON.stringify({ name: "native-shared-snapshot-qa", type: "module", exports: { ".": "./index.js" } }))
-  await writeFile(join(qa.plugin, "index.js"), `import momo from ${JSON.stringify(source)};
+  const source = resolve(process.env.MOMO_NATIVE_PLUGIN_ENTRY ?? "dist/index.js")
+  type QAHarness = Awaited<ReturnType<typeof harness>>
+  async function installFixture(qa: QAHarness) {
+    await writeFile(join(qa.plugin, "package.json"), JSON.stringify({ name: "native-shared-snapshot-qa", type: "module", exports: { ".": "./index.js" } }))
+    await writeFile(join(qa.plugin, "index.js"), `import momo from ${JSON.stringify(source)};
 export default{id:'oh-my-openagent',async setup(ctx){
-const allowed=${JSON.stringify(loopback)}, prefix=${JSON.stringify(prefix)}, exact=${JSON.stringify(fromRelease)};
+const allowed=${JSON.stringify(loopback)}, prefix=${JSON.stringify(prefix)}, exact=${JSON.stringify(fromRelease)}, bootstrap=${JSON.stringify(bootstrapModel)};
 const get=globalThis.fetch;
 globalThis.fetch=Object.assign((input,init)=>{const url=typeof input==='string'?input:input instanceof URL?input.href:input.url;
-if(url.startsWith(prefix))return get(allowed+'/catalog/'+url.slice(prefix.length),init);
+if(url.startsWith(prefix))return ${mode === "published" ? "get(input,init)" : "get(allowed+'/catalog/'+url.slice(prefix.length),init)"};
 if(new URL(url).hostname==='127.0.0.1')return get(input,init);
 throw Error('QA blocked non-loopback fetch '+new URL(url).origin);
 },{preconnect:get.preconnect});
@@ -128,21 +131,24 @@ await ctx.provider.transform(editor=>{
 for(const row of editor.list())editor.remove(row.provider.id);
 add(editor,'qa-root','aisdk:@ai-sdk/openai-compatible',allowed+'/model/v1',[['root',1],['not-on-live-endpoint']]);
 add(editor,'qa-manager','aisdk:@ai-sdk/openai-compatible',allowed+'/manager/v1',[]);
-add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],['outside-pool']]);
+add(editor,'openai','aisdk:@ai-sdk/openai','https://api.openai.com/v1',[[exact,0.5],[exact.toUpperCase()],[exact,undefined,{baseURL:allowed+'/proxy/v1'},'same-id-custom-proxy'],[bootstrap],['outside-pool']]);
 });
 await ctx.provider.reload();return momo.setup(ctx);}};`)
-  await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "service.json"), JSON.stringify({ password: "local-qa" }))
-  await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "opencode.json"), JSON.stringify({ plugins: [`file:${qa.plugin}`], model: "qa-root/root", agent: "momo-orchestrator" }))
-  await writeFile(join(qa.project, ".omo/omo.jsonc"), JSON.stringify({ "[opencode]": { catalog: { auto_research: true }, manager: {
-    jev: { provider_id: "qa-manager", base_url: `${loopback}/manager/v1`, model: "manager", max_attempts: 1 },
-  } } }))
-  await writeFile(join(qa.env.HOME!, ".omo/model-pool.json"), JSON.stringify({ version: 1, allowed:
-    [fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy"].map(modelID => ({ providerID: "openai", modelID })), updatedAt: asOf }))
-  const cachePath = join(qa.env.HOME!, ".omo/native/shared-catalog-v1.json")
+    await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "service.json"), JSON.stringify({ password: "local-qa" }))
+    await writeFile(join(qa.env.OPENCODE_CONFIG_DIR!, "opencode.json"), JSON.stringify({ plugins: [`file:${qa.plugin}`], model: "qa-root/root", agent: "momo-orchestrator" }))
+    await writeFile(join(qa.project, ".omo/omo.jsonc"), JSON.stringify({ "[opencode]": { catalog: { auto_research: true }, manager: {
+      jev: { provider_id: "qa-manager", base_url: `${loopback}/manager/v1`, model: "manager", max_attempts: 1 },
+    } } }))
+    await writeFile(join(qa.env.HOME!, ".omo/model-pool.json"), JSON.stringify({ version: 1, allowed:
+      [fromRelease, fromRelease.toUpperCase(), "same-id-custom-proxy", bootstrapModel].map(modelID => ({ providerID: "openai", modelID })), updatedAt: asOf }))
+  }
+  const cacheFor = (qa: QAHarness) => join(qa.env.HOME!, ".omo/native/shared-catalog-v1.json")
+  const cachePath = cacheFor(qa)
+  await installFixture(qa)
   let client = await qa.start()
   receipt.version = (await client.server.info()).version
-  async function capture() {
-    const read = async () => (await client.rpc.call({ rpcID: "momo.native", method: "catalogSnapshot", input: {}, location: { directory: qa.project } }) as { output: { snapshot: Catalog } }).output.snapshot
+  async function capture(surface = client, directory = qa.project) {
+    const read = async () => (await surface.rpc.call({ rpcID: "momo.native", method: "catalogSnapshot", input: {}, location: { directory } }) as { output: { snapshot: Catalog } }).output.snapshot
     const data = await until(read, result => result.models.length >= 4, "live model catalog")
     const exact = data.models.find(row => row.id === fromRelease)
     assert(exact)
@@ -157,16 +163,24 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
   }
   const initial = await capture()
   assert(initial.sharedCatalog)
-  const session = await client.session.create({ location: { directory: qa.project }, agent: "momo-orchestrator", model: { providerID: "qa-root", id: "root" } })
-  await client.session.prompt({ sessionID: session.id, text: "Choose an eligible worker in the local test fixture." })
-  await client.session.wait({ sessionID: session.id })
-  if (requests.length !== 1) {
-    receipt.toolContext = await client.session.context({ sessionID: session.id })
-    receipt.taskDiagnostic = await client.rpc.call({ rpcID: "momo.native", method: "tasks", input: { rootSessionID: session.id }, location: { directory: qa.project } })
+  async function select() {
+    const previousRequests = requests.length
+    usedTool = false
+    const session = await client.session.create({ location: { directory: qa.project }, agent: "momo-orchestrator", model: { providerID: "qa-root", id: "root" } })
+    await client.session.prompt({ sessionID: session.id, text: "Choose an eligible worker in the local test fixture." })
+    try { await until(async () => requests.length, count => count > previousRequests, "one on-demand native routing request", 15_000) }
+    catch (error) {
+      receipt.toolContext = await client.session.context({ sessionID: session.id })
+      receipt.taskDiagnostic = await client.rpc.call({ rpcID: "momo.native", method: "tasks", input: { rootSessionID: session.id }, location: { directory: qa.project } })
+      throw error
+    }
+    await client.session.wait({ sessionID: session.id })
+    assert.equal(requests.length, previousRequests + 1, "Expected one on-demand route, not background requests")
+    const criteria = requests.at(-1)!.questions.candidate!.criteria
+    assert(!Object.keys(criteria).some(key => key.includes("outside-pool") || key.includes("qa-root") || key.startsWith("catalog-researcher|")))
+    return criteria
   }
-  assert.equal(requests.length, 1, "Expected exactly one on-demand route after startup")
-  const criteria = requests[0]!.questions.candidate!.criteria
-  assert(!Object.keys(criteria).some(key => key.includes("outside-pool") || key.includes("qa-root")))
+  const criteria = await select()
   const exact = JSON.parse(criteria[`worker|openai/${fromRelease}`]!)
   assert.equal(exact.pricesPerMillion.input, 0.5)
   assert.equal(exact.referencePrice.kind, "shared-catalog-reference")
@@ -174,34 +188,75 @@ await ctx.provider.reload();return momo.setup(ctx);}};`)
   const unknown = JSON.parse(criteria[`worker|openai/${fromRelease.toUpperCase()}`]!)
   assert.equal(unknown.sharedCatalog, "unknown")
   await qa.stop()
-  async function expired() {
-    const disk = JSON.parse(await readFile(cachePath, "utf8"))
-    disk.checkedAt = Date.now() - 86_420_000
-    await writeFile(cachePath, JSON.stringify(disk))
+  if (mode === "published") {
+    assert.equal(initial.sharedCatalog.revision, receipt.publicSHA256)
+    const consumed = async (path: string) => Buffer.from(JSON.parse(await readFile(path, "utf8")).payload, "base64")
+    const first = await consumed(cachePath)
+    assert.equal(sha256(first), receipt.publicSHA256)
+    const secondEvidence = join(evidence, "second-native-client")
+    const second = await harness(binary, secondEvidence, { allowConcurrentMessageWrites: true })
+    try {
+      await installFixture(second)
+      const surface = await second.start()
+      assert.equal((await capture(surface, second.project)).sharedCatalog?.revision, receipt.publicSHA256)
+      assert.equal(first.compare(await consumed(cacheFor(second))), 0, "Independent native homes must cache identical released bytes")
+      receipt.independentNativePublicClients = 2
+    } finally {
+      receipt.secondCleanup = await second.cleanup()
+    }
+  } else {
+    async function expired() {
+      const disk = JSON.parse(await readFile(cachePath, "utf8"))
+      disk.checkedAt = Date.now() - 86_420_000
+      await writeFile(cachePath, JSON.stringify(disk))
+    }
+    await expired()
+    stage = "same"; client = await qa.start()
+    assert.equal((await capture()).sharedCatalog?.stale, false)
+    assert.deepEqual(urlLog.filter(row => row.stage === "same"), [{ stage: "same", path: "/catalog/manifest.json", etag: '"fixture"' }])
+    await qa.stop()
+    await expired()
+    const valid = pair
+    const corrupt = JSON.parse(pair.manifest)
+    corrupt.asOf = new Date(Date.now() + 1000).toISOString()
+    corrupt.sha256 = "f".repeat(64)
+    path = corrupt.path = `snapshots/${corrupt.sha256}.json`
+    pair = { ...pair, manifest: JSON.stringify(corrupt) }
+    stage = "corrupt"; client = await qa.start()
+    assert.equal((await capture()).sharedCatalog?.revision, initial.sharedCatalog.revision)
+    assert.equal(urlLog.filter(row => row.stage === "corrupt").length, 2)
+    await qa.stop()
+    pair = valid
+    stage = "offline"; client = await qa.start()
+    assert.equal((await capture()).sharedCatalog?.revision, initial.sharedCatalog.revision)
+    await qa.stop()
+    const next = parseSharedCatalogSnapshot(JSON.parse(valid.snapshot))
+    const previous = next.offers.get(`openai/${fromRelease}`)
+    assert(previous)
+    const updated = JSON.parse(valid.snapshot)
+    updated.asOf = new Date().toISOString()
+    updated.offers[0].inputUSDPerMillion = (previous.inputUSDPerMillion ?? 0) + 1
+    const updatedBytes = JSON.stringify(updated)
+    const updatedSHA = sha256(updatedBytes)
+    path = `snapshots/${updatedSHA}.json`
+    pair = { manifest: JSON.stringify({ schemaVersion: 1, asOf: updated.asOf, sha256: updatedSHA, bytes: Buffer.byteLength(updatedBytes), path }), snapshot: updatedBytes }
+    stage = "changed"; client = await qa.start()
+    assert.equal((await capture()).sharedCatalog?.revision, updatedSHA, "Valid replacement must be installed")
+    assert.equal(urlLog.filter(row => row.stage === "changed").length, 2)
+    await qa.stop()
+    stage = "offline"; client = await qa.start()
+    assert.equal((await capture()).sharedCatalog?.revision, updatedSHA, "Restart must use the persisted replacement")
+    await qa.stop()
+    await writeFile(cachePath, "corrupt-on-disk")
+    client = await qa.start()
+    assert.equal((await capture()).sharedCatalog, undefined, "Cold offline boot must keep local models and drop corrupt enrichment")
+    const offlineCriteria = await select()
+    const offlineKnown = JSON.parse(offlineCriteria[`worker|openai/${bootstrapModel}`]!)
+    assert.equal(offlineKnown.knowledge.known, true)
+    assert.equal(offlineKnown.referencePrice, undefined)
+    assert.equal(JSON.parse(offlineCriteria[`worker|openai/${fromRelease.toUpperCase()}`]!).knowledge, "unknown")
+    receipt.exactOfflineBootstrap = true
   }
-  await expired()
-  stage = "same"; client = await qa.start()
-  assert.equal((await capture()).sharedCatalog?.stale, false)
-  assert.deepEqual(urlLog.filter(row => row.stage === "same"), [{ stage: "same", path: "/catalog/manifest.json", etag: '"fixture"' }])
-  await qa.stop()
-  await expired()
-  const valid = pair
-  const corrupt = JSON.parse(pair.manifest)
-  corrupt.asOf = new Date(Date.now() + 1000).toISOString()
-  corrupt.sha256 = "f".repeat(64)
-  path = corrupt.path = `snapshots/${corrupt.sha256}.json`
-  pair = { ...pair, manifest: JSON.stringify(corrupt) }
-  stage = "corrupt"; client = await qa.start()
-  assert.equal((await capture()).sharedCatalog?.revision, initial.sharedCatalog.revision)
-  assert.equal(urlLog.filter(row => row.stage === "corrupt").length, 2)
-  await qa.stop()
-  pair = valid
-  stage = "offline"; client = await qa.start()
-  assert.equal((await capture()).sharedCatalog?.revision, initial.sharedCatalog.revision)
-  await qa.stop()
-  await writeFile(cachePath, "corrupt-on-disk")
-  client = await qa.start()
-  assert.equal((await capture()).sharedCatalog, undefined, "Cold offline boot must keep local models and drop corrupt enrichment")
   assert.equal(errors.length, 0, "Fixture received unexpected requests")
   receipt.status = "passed"
 } finally {

@@ -13,7 +13,7 @@ const rate = z.number().finite().nonnegative().nullable()
 const source = z.strictObject({
   id, url: z.url({ protocol: /^https$/ }).max(2048).refine(value => {
     const url = new URL(value)
-    return !url.username && !url.password
+    return !url.username && !url.password && !url.search
   }),
   attribution: label, license: label, sha256: z.string().regex(/^[a-f0-9]{64}$/), asOf: date,
 })
@@ -88,5 +88,7 @@ export function readNativeSharedCatalog(home: string, network: boolean) {
     reader = createSharedSnapshotReader({ manifestURL, cachePath, decode: parseSharedCatalogSnapshot })
     readers.set(cachePath, reader)
   }
-  return reader.read(network && process.env.MOMO_DISABLE_SHARED_CATALOG_FETCH !== "1")
+  const disabled = [process.env.MOMO_DISABLE_SHARED_CATALOG_FETCH, process.env.MOMO_DISABLE_PRICE_CATALOG_FETCH]
+    .some(value => value === "1" || value?.toLowerCase() === "true")
+  return reader.read(network && !disabled)
 }

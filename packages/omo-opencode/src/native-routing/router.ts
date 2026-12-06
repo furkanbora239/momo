@@ -47,6 +47,11 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return config.getAdvisorModels?.() ?? config.advisorModels ?? []
   }
 
+  function activeRoles(input: NativeRouteInput): readonly NativeRole[] {
+    const roles = allowedRoles(input)
+    return config.disableCatalogResearch ? roles.filter(role => role !== "catalog-researcher") : roles
+  }
+
   const exclusive = <T>(operation: () => Promise<T>): Promise<T> => {
     const next = mutationQueue.then(operation, operation)
     mutationQueue = next.then(() => undefined, () => undefined)
@@ -86,7 +91,8 @@ export function createNativeRouter(deps: NativeRouterDeps) {
 
   async function snapshot(input: NativeRouteInput): Promise<NativeCandidate[]> {
     const revisionRole = input.revisionOfTaskID && input.sourceDecisionID ? byDecision.get(input.sourceDecisionID)?.selected?.role : undefined
-    const roles = revisionRole ? allowedRoles(input).filter(role => role === revisionRole) : allowedRoles(input)
+    const configuredRoles = activeRoles(input)
+    const roles = revisionRole ? configuredRoles.filter(role => role === revisionRole) : configuredRoles
     const advisorConsultation = input.kind === "consultation"
     if (advisorConsultation && advisorModels().length === 0) return []
     const catalogFacts = await deps.catalog.listAvailable()
@@ -117,7 +123,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     const key = refKey(model)
     const pending = researchQueued.get(key)
     if (pending) return pending
-    if (!deps.knowledge.research) return Promise.resolve()
+    if (config.disableCatalogResearch || !deps.knowledge.research) return Promise.resolve()
     const queued = Promise.resolve()
       .then(() => deps.knowledge.research?.(model, context))
       .catch((error) => {
@@ -147,7 +153,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     return {
       decisionId,
       input,
-      allowedRoles: allowedRoles(input),
+      allowedRoles: activeRoles(input),
       candidates,
       knowledge: [...knownFacts.values()],
       outcomes,
@@ -335,7 +341,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
     const validConfidence = Number.isFinite(answer.confidence) && answer.confidence >= 0 && answer.confidence <= 1
     const confidence = Math.min(answer.confidence, answer.laneConfidence ?? answer.confidence)
     const expectedLane = candidate && departmentRole(candidate.role) ? "department" : "direct"
-    const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && allowedRoles(input).includes(candidate.role) &&
+    const decisionValid = candidate && validConfidence && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && activeRoles(input).includes(candidate.role) &&
       (input.requiredRole !== undefined ? answer.role === input.requiredRole : input.kind !== "consultation" ? answer.role !== "advisor" : answer.role === "advisor") &&
       answer.lane === expectedLane
     if (!decisionValid || confidence < threshold) {
@@ -451,6 +457,7 @@ export function createNativeRouter(deps: NativeRouterDeps) {
   }
 
   async function bindResearch(input: NativeRouteInput, model: NativeModelRef): Promise<NativeRouteResult> {
+    if (config.disableCatalogResearch) return { kind: "unavailable", reason: "native catalog research is disabled" }
     return exclusive(async () => {
       await ensureLoaded()
       if (input.requiredRole !== "catalog-researcher" || input.parentRole !== "orchestrator" || input.rootSessionID !== input.parentSessionID || input.kind !== "task") return { kind: "unavailable", reason: "explicit maintenance binding requires root catalog research" }

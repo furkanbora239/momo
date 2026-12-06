@@ -29,6 +29,8 @@ async function fixture() {
     manifestURL: url, cachePath, decode, now: () => current,
     fetchImpl: Object.assign(async (requested: Parameters<typeof fetch>[0], init?: RequestInit) => {
       expect(init?.redirect).toBe("error")
+      expect(init?.credentials).toBe("omit")
+      expect(new Headers(init?.headers).has("Authorization")).toBe(false)
       const path = new URL(String(requested)).pathname
       const header = new Headers(init?.headers).get("If-None-Match")
       requests.push([path, header])
@@ -71,6 +73,7 @@ test("corrupt, oversized, malformed and offline downloads never replace the last
     () => Response.json({ ...next.manifest, path: `https://example.test/${next.manifest.path}` }),
     () => Response.json({ ...next.manifest, schemaVersion: 2 }),
     () => Response.json(pair(today - day, true).manifest),
+    () => new Response(null, { status: 304, headers: { etag: '"different"' } }),
     (path: string) => path.endsWith(".json") && path.includes("manifest") ? Response.json(next.manifest) : new Response(first.bytes),
     (path: string) => path.endsWith("/manifest.json") ? Response.json(next.manifest) : new Response(next.bytes + "over limit"),
   ]
@@ -79,7 +82,7 @@ test("corrupt, oversized, malformed and offline downloads never replace the last
     setReply(reply)
     expect(await reader().read()).toMatchObject({ snapshot: first.snapshot, stale: true })
     expect(await readFile(cachePath, "utf8")).toBe(saved)
-    expect(requests.length - before).toBe(index < 5 ? 1 : 2)
+    expect(requests.length - before).toBe(index < 6 ? 1 : 2)
   }
   const cold = reader()
   await writeFile(cachePath, saved.replace(JSON.parse(saved).payload, Buffer.from(next.bytes).toString("base64")))
